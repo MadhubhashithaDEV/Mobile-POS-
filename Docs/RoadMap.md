@@ -106,7 +106,7 @@ flowchart LR
 - [x] **M4.5** Implement Held Orders (`holdOrder` / `resumeHeldOrder`).
 - [x] **M4.6** Implement Returns & Refunds engine (`processRefund` with refundable balance guard, restock option, reversal journals).
 - [x] **M4.7** Implement Receipt data model builder (`buildSaleReceiptModel` with duplicate flag & Sinhala/Tamil raster detection).
-- [~] **M4.8** Core POS checkout (`pos.tsx`) and receipt preview (`receipt.tsx`) screens authored; discount modal, split-payment UI, history, and refund screens pending.
+- [x] **M4.8** Build POS mobile UI screens (`pos.tsx` using `ui-ux-pro-max` standards: segmented Checkout/Held/History, category filter, barcode scan shortcut, live stock badges, price-list & customer selectors, editable cart, fixed/% discount sheet, hold/resume orders, split-payment sheet with unverified QR/bank warning, receipt link, and partial/full refund sheet with restock toggle). *(Device render requires `npm install` online.)*
 - [x] **M4.9** Automated checkout tests passing (Plan.md §5.5 LKR 10,000 / 6,000 COGS, atomic rollback, unverified LANKAQR pending status, refund cap enforcement).
 
 **Milestone 4 Exit Criteria:** Complete cash sale & refund flow works fully offline, survives app restarts, reduces stock, and posts balanced ledger entries.
@@ -229,7 +229,7 @@ flowchart LR
 | M1 | Project Foundation & Architecture Blueprint | Complete (native `npm install` pending online) |
 | M2 | Local DB, Auth & Core Accounting Primitives | Core Complete & Tested (16-domain SQL + Repo) |
 | M3 | Product Catalog & Inventory Engine | Complete & Tested (Device render pending `npm install`) |
-| M4 | Offline POS Checkout Engine | Core Complete & Tested (Atomic sale/refund/receipt) |
+| M4 | Offline POS Checkout Engine | Complete & Tested (Live camera & device render pending `npm install`) |
 | M5 | Printing & Peripheral Hardware Abstraction | Core Complete & Tested (Physical BT matrix `[!]`) |
 | M6 | Payment Orchestration & Provider Adapters | Core/Mocks Complete (Real acquirers `[!]`) |
 | M7 | Full Financial Accounting Engine | Core Complete & Tested (AR/AP/Bank recon pending) |
