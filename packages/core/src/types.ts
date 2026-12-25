@@ -429,6 +429,47 @@ export interface GiftCardTransaction {
   createdAt: string;
 }
 
+export interface Promotion {
+  id: string;
+  businessId: string;
+  name: string;
+  discountType: 'fixed' | 'bps';
+  discountValue: number; // MinorUnits if 'fixed', BasisPoints (0..10000) if 'bps'
+  minSubtotal: MinorUnits;
+  startsAt?: string; // ISO 8601
+  endsAt?: string; // ISO 8601
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface Coupon {
+  id: string;
+  promotionId: string;
+  code: string;
+  maxRedemptions?: number;
+  redemptionCount: number;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface PromotionRedemption {
+  id: string;
+  promotionId: string;
+  couponId?: string;
+  saleId: string;
+  discountAmount: MinorUnits;
+  createdAt: string;
+}
+
+export interface CouponEvaluationResult {
+  valid: boolean;
+  reason?: string;
+  promotionId?: string;
+  couponId?: string;
+  discountType?: 'fixed' | 'bps';
+  discountValue?: number;
+}
+
 export interface AgingBucketSummary {
   entityId: string;
   entityName: string;

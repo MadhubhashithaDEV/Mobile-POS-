@@ -2092,6 +2092,122 @@ describe('M9.3 — Gift Cards (Issuance, Balance & GL 2200 Liability)', () => {
   });
 });
 
+describe('M9.4 — Promotions & Coupons Engine', () => {
+  it('enforces date windows, min subtotal, redemption caps, atomic rollback, and balanced accounting', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Galle Promo Mart',
+      mode: 'supermarket',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'GP',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+    const cashier = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Ishara',
+      username: 'ishara',
+      pin: '4321',
+      role: 'cashier',
+    });
+
+    const prod = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'RICE-10KG',
+      name: 'Red Samba 10kg',
+      costPrice: parseMoney('1500.00'),
+      basePrice: parseMoney('2500.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: prod.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 50000,
+      unitCost: parseMoney('1500.00'),
+    });
+
+    // Fixed LKR 500 off orders >= LKR 4,000 valid in Dec 2026, max 1 redemption
+    const promo = repo.createPromotion({
+      actorId: setup.owner.id,
+      name: 'Year-End LKR 500 Off',
+      discountType: 'fixed',
+      discountValue: parseMoney('500.00'),
+      minSubtotal: parseMoney('4000.00'),
+      startsAt: '2026-12-01T00:00:00Z',
+      endsAt: '2026-12-31T23:59:59Z',
+    });
+    repo.createCoupon({
+      actorId: setup.owner.id,
+      promotionId: promo.id,
+      code: 'dec500',
+      maxRedemptions: 1,
+    });
+
+    // Outside window (expired / not started)
+    assert.equal(repo.evaluateCoupon('DEC500', parseMoney('5000.00'), '2026-11-30T00:00:00Z').valid, false);
+    assert.equal(repo.evaluateCoupon('DEC500', parseMoney('5000.00'), '2027-01-01T00:00:00Z').valid, false);
+    // Below minSubtotal
+    assert.equal(repo.evaluateCoupon('DEC500', parseMoney('2500.00'), '2026-12-26T00:00:00Z').valid, false);
+    // Valid inside window with sufficient spend
+    assert.equal(repo.evaluateCoupon('DEC500', parseMoney('5000.00'), '2026-12-26T00:00:00Z').valid, true);
+
+    // Rollback preserves redemptionCount === 0
+    assert.throws(() =>
+      repo.completeSale({
+        cashierId: cashier.id,
+        registerId: setup.register.id,
+        warehouseId: setup.warehouse.id,
+        asOfIso: '2026-12-26T10:00:00Z',
+        couponCode: 'DEC500',
+        lines: [{ productId: prod.id, quantityScaled: 2000 }],
+        payments: [{ method: 'cash', amount: parseMoney('4500.00'), isVerified: true }],
+        __simulateFailureBeforeCommit: true,
+      })
+    );
+    assert.equal(repo.listCoupons(promo.id)[0]!.redemptionCount, 0);
+
+    // Valid checkout with cashier (no ad-hoc discount perm needed for promo coupon!)
+    const sale = repo.completeSale({
+      cashierId: cashier.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      asOfIso: '2026-12-26T10:00:00Z',
+      couponCode: 'dec500',
+      lines: [{ productId: prod.id, quantityScaled: 2000 }],
+      payments: [{ method: 'cash', amount: parseMoney('4500.00'), isVerified: true }],
+    });
+    assert.equal(sale.subtotal, parseMoney('5000.00'));
+    assert.equal(sale.discountTotal, parseMoney('500.00'));
+    assert.equal(sale.grandTotal, parseMoney('4500.00'));
+    assert.equal(repo.listCoupons(promo.id)[0]!.redemptionCount, 1);
+    assert.equal(repo.listPromotionRedemptions(promo.id).length, 1);
+
+    // Second use exceeds maxRedemptions = 1
+    assert.throws(
+      () =>
+        repo.completeSale({
+          cashierId: cashier.id,
+          registerId: setup.register.id,
+          warehouseId: setup.warehouse.id,
+          asOfIso: '2026-12-26T11:00:00Z',
+          couponCode: 'DEC500',
+          lines: [{ productId: prod.id, quantityScaled: 2000 }],
+          payments: [{ method: 'cash', amount: parseMoney('4500.00'), isVerified: true }],
+        }),
+      /redemption limit/i
+    );
+
+    assert.equal(repo.getTrialBalance().isBalanced, true);
+    assert.equal(repo.getBalanceSheet().isBalanced, true);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

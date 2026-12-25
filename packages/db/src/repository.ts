@@ -45,6 +45,8 @@ import type {
   CashSession,
   Category,
   AgingBucketSummary,
+  Coupon,
+  CouponEvaluationResult,
   Customer,
   CustomerAddress,
   CustomerGroup,
@@ -67,6 +69,8 @@ import type {
   Product,
   ProductPrice,
   ProductTrackingType,
+  Promotion,
+  PromotionRedemption,
   PurchaseOrder,
   PurchaseOrderLine,
   PurchaseOrderStatus,
@@ -142,6 +146,9 @@ export interface PosStateSnapshot {
   loyaltyTransactions: LoyaltyTransaction[];
   giftCards: GiftCard[];
   giftCardTransactions: GiftCardTransaction[];
+  promotions: Promotion[];
+  coupons: Coupon[];
+  promotionRedemptions: PromotionRedemption[];
   suppliers: Supplier[];
   purchaseOrders: PurchaseOrder[];
   supplierInvoices: SupplierInvoice[];
@@ -195,6 +202,9 @@ function emptyState(): PosStateSnapshot {
     loyaltyTransactions: [],
     giftCards: [],
     giftCardTransactions: [],
+    promotions: [],
+    coupons: [],
+    promotionRedemptions: [],
     suppliers: [],
     purchaseOrders: [],
     supplierInvoices: [],
@@ -256,6 +266,7 @@ export interface CompleteSaleInput {
   payments: readonly PaymentAllocationInput[];
   cartDiscountType?: 'fixed' | 'bps';
   cartDiscountValue?: number;
+  couponCode?: string;
   /** Internal fault-injection hook solely for testing atomic rollback. */
   __simulateFailureBeforeCommit?: boolean;
 }
@@ -1922,6 +1933,149 @@ export class PosRepository {
   }
 
   // ---------------------------------------------------------------------------
+  // M9.4: Promotions & Coupons Engine
+  // ---------------------------------------------------------------------------
+
+  createPromotion(params: {
+    actorId: string;
+    name: string;
+    discountType: 'fixed' | 'bps';
+    discountValue: number;
+    minSubtotal?: MinorUnits;
+    startsAt?: string;
+    endsAt?: string;
+    isActive?: boolean;
+  }): Promotion {
+    const actor = this.requireUser(params.actorId);
+    if (
+      !actor.permissions.includes('settings.manage') &&
+      !actor.permissions.includes('sales.discount')
+    ) {
+      assertPermission(actor, 'settings.manage');
+    }
+    const business = this.requireBusiness();
+    assertSafePositiveInt(params.discountValue, 'promotion.discountValue');
+    if (params.discountType === 'bps' && params.discountValue > 10000) {
+      throw new RangeError('Percentage promotion discountValue cannot exceed 10000 bps (100%).');
+    }
+    const minSubtotal = params.minSubtotal ?? minor(0);
+    assertSafeNonNegativeInt(minSubtotal, 'promotion.minSubtotal');
+    if (params.startsAt && params.endsAt && params.endsAt < params.startsAt) {
+      throw new Error('Promotion endsAt cannot be earlier than startsAt.');
+    }
+
+    const promo: Promotion = {
+      id: generateUuid(),
+      businessId: business.id,
+      name: assertNonEmpty(params.name, 'promotion.name'),
+      discountType: params.discountType,
+      discountValue: params.discountValue,
+      minSubtotal,
+      startsAt: params.startsAt,
+      endsAt: params.endsAt,
+      isActive: params.isActive ?? true,
+      createdAt: nowIso(),
+    };
+    this.state.promotions.push(promo);
+    this.recordAuditAndSync(actor.id, 'promotion.created', 'promotion', promo.id, {
+      name: promo.name,
+      discountType: promo.discountType,
+      discountValue: promo.discountValue,
+    });
+    return clone(promo);
+  }
+
+  createCoupon(params: {
+    actorId: string;
+    promotionId: string;
+    code: string;
+    maxRedemptions?: number;
+  }): Coupon {
+    const actor = this.requireUser(params.actorId);
+    if (
+      !actor.permissions.includes('settings.manage') &&
+      !actor.permissions.includes('sales.discount')
+    ) {
+      assertPermission(actor, 'settings.manage');
+    }
+    const promo = this.state.promotions.find((p) => p.id === params.promotionId);
+    if (!promo) throw new Error(`Promotion not found: ${params.promotionId}`);
+    const code = assertNonEmpty(params.code, 'coupon.code').toUpperCase();
+    if (this.state.coupons.some((c) => c.code === code)) {
+      throw new Error(`Coupon code "${code}" already exists.`);
+    }
+    if (params.maxRedemptions !== undefined) {
+      assertSafePositiveInt(params.maxRedemptions, 'coupon.maxRedemptions');
+    }
+    const coupon: Coupon = {
+      id: generateUuid(),
+      promotionId: promo.id,
+      code,
+      maxRedemptions: params.maxRedemptions,
+      redemptionCount: 0,
+      isActive: true,
+      createdAt: nowIso(),
+    };
+    this.state.coupons.push(coupon);
+    return clone(coupon);
+  }
+
+  evaluateCoupon(
+    code: string,
+    subtotal: MinorUnits,
+    asOfIso: string = nowIso()
+  ): CouponEvaluationResult {
+    const clean = code.trim().toUpperCase();
+    const coupon = this.state.coupons.find((c) => c.code === clean);
+    if (!coupon) return { valid: false, reason: `Coupon "${clean}" not found.` };
+    if (!coupon.isActive) return { valid: false, reason: `Coupon "${clean}" is inactive.` };
+    if (coupon.maxRedemptions !== undefined && coupon.redemptionCount >= coupon.maxRedemptions) {
+      return { valid: false, reason: `Coupon "${clean}" redemption limit reached.` };
+    }
+    const promo = this.state.promotions.find((p) => p.id === coupon.promotionId);
+    if (!promo || !promo.isActive) {
+      return { valid: false, reason: `Promotion for coupon "${clean}" is inactive.` };
+    }
+    if (promo.startsAt && asOfIso < promo.startsAt) {
+      return { valid: false, reason: `Promotion for coupon "${clean}" has not started yet.` };
+    }
+    if (promo.endsAt && asOfIso > promo.endsAt) {
+      return { valid: false, reason: `Promotion for coupon "${clean}" has expired.` };
+    }
+    if (subtotal < promo.minSubtotal) {
+      return {
+        valid: false,
+        reason: `Minimum subtotal (${promo.minSubtotal}) not met for coupon "${clean}".`,
+      };
+    }
+    return {
+      valid: true,
+      promotionId: promo.id,
+      couponId: coupon.id,
+      discountType: promo.discountType,
+      discountValue: promo.discountValue,
+    };
+  }
+
+  listPromotions(): Promotion[] {
+    return clone(this.state.promotions);
+  }
+
+  listCoupons(promotionId?: string): Coupon[] {
+    return clone(
+      this.state.coupons.filter((c) => !promotionId || c.promotionId === promotionId)
+    );
+  }
+
+  listPromotionRedemptions(promotionId?: string): PromotionRedemption[] {
+    return clone(
+      this.state.promotionRedemptions.filter(
+        (r) => !promotionId || r.promotionId === promotionId
+      )
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // M8.2: Purchase Orders Lifecycle
   // ---------------------------------------------------------------------------
 
@@ -2286,10 +2440,25 @@ export class PosRepository {
         assertPermission(cashier, 'sales.discount');
       }
 
-      // Apply configured customer-group discount automatically when no explicit cart discount was set
+      // Apply configured coupon OR customer-group discount automatically when no explicit cart discount was set
       let effectiveDiscountType = input.cartDiscountType;
       let effectiveDiscountValue = input.cartDiscountValue;
-      if (!effectiveDiscountValue && input.customerId) {
+      let appliedCouponEval: CouponEvaluationResult | undefined;
+
+      if (input.couponCode && !effectiveDiscountValue) {
+        const preDiscount = calculateCartPricing(pricingInputs, settings.taxMode);
+        const evalRes = this.evaluateCoupon(
+          input.couponCode,
+          preDiscount.subtotal,
+          input.asOfIso ?? nowIso()
+        );
+        if (!evalRes.valid) {
+          throw new Error(evalRes.reason ?? 'Invalid coupon.');
+        }
+        effectiveDiscountType = evalRes.discountType;
+        effectiveDiscountValue = evalRes.discountValue;
+        appliedCouponEval = evalRes;
+      } else if (!effectiveDiscountValue && input.customerId) {
         const cust = this.state.customers.find((c) => c.id === input.customerId);
         const group = cust?.groupId
           ? this.state.customerGroups.find((g) => g.id === cust.groupId)
@@ -2624,6 +2793,20 @@ export class PosRepository {
       };
       this.state.sales.push(sale);
       this.state.activeCart = [];
+
+      // Record promotion/coupon redemption atomically inside the sale transaction
+      if (appliedCouponEval?.valid && appliedCouponEval.promotionId && appliedCouponEval.couponId) {
+        const coupon = this.state.coupons.find((c) => c.id === appliedCouponEval!.couponId);
+        if (coupon) coupon.redemptionCount += 1;
+        this.state.promotionRedemptions.push({
+          id: generateUuid(),
+          promotionId: appliedCouponEval.promotionId,
+          couponId: appliedCouponEval.couponId,
+          saleId: sale.id,
+          discountAmount: pricing.discountTotal,
+          createdAt: input.asOfIso ?? ts,
+        });
+      }
 
       // Record immutable customer AR ledger debit for credit portion of this sale
       if (creditInThisSale > 0 && input.customerId) {
