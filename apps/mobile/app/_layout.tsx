@@ -16,6 +16,7 @@ export default function RootLayout(): React.ReactElement {
             <Stack.Screen name="scanner" options={{ presentation: 'modal', title: 'Scan Barcode' }} />
             <Stack.Screen name="receipt" options={{ presentation: 'modal', title: 'Receipt' }} />
             <Stack.Screen name="hardware" options={{ title: 'Hardware & Printers' }} />
+            <Stack.Screen name="purchasing" options={{ headerShown: true, title: 'Purchasing' }} />
             <Stack.Screen name="settings" options={{ title: 'Settings' }} />
           </Stack>
         </AppProvider>

@@ -167,7 +167,7 @@ flowchart LR
 - [x] **M8.4** Implement Supplier Invoices & automatic AP / Inventory / Expense journal posting (auto-created on GRN + `createSupplierInvoice`).
 - [x] **M8.5** Implement Supplier Payments (cash/bank, partial/full FIFO or targeted invoice allocations via `recordSupplierPayment`).
 - [x] **M8.6** Implement Supplier Returns & Debit Notes (`createSupplierReturn`, `listSupplierReturns`, stock/batch deduction, `ap_debit_note` reducing AP invoices & GL `2000`, `cash_refund` posting DR `1000` / CR `1200`).
-- [ ] **M8.7** Build Purchasing mobile UI screens and integration tests.
+- [x] **M8.7** Build Purchasing mobile UI screen (`purchasing.tsx` using `ui-ux-pro-max` standards: Suppliers, POs, Invoices, Add Supplier, Create/Approve/Receive/Cancel PO, Pay Supplier, Return/Debit Note; EN/SI/TA parity & integration tests green). *(Device render requires `npm install` online.)*
 
 ---
 
@@ -233,7 +233,7 @@ flowchart LR
 | M5 | Printing & Peripheral Hardware Abstraction | Core Complete & Tested (Physical BT matrix `[!]`) |
 | M6 | Payment Orchestration & Provider Adapters | Core/Mocks Complete (Real acquirers `[!]`) |
 | M7 | Full Financial Accounting Engine | Complete & Tested (Cash Flow Statement enhancement pending) |
-| M8 | Purchasing & Supplier Management | Engine Complete & Tested (UI screens in M8.7 pending) |
+| M8 | Purchasing & Supplier Management | Complete & Tested (Device render pending `npm install`) |
 | M9 | CRM, Loyalty & Workforce | Pending (Basic customer/credit/loyalty in Repo) |
 | M10 | Industry-Specific Business Modes | Started (Mode engine done; vertical workflows pending) |
 | M11 | Reporting, Exports & Advanced Offline Ops | Pending |
