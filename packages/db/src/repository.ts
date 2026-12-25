@@ -75,6 +75,8 @@ import type {
   StockTransfer,
   StockTransferLine,
   Supplier,
+  SupplierInvoice,
+  SupplierPayment,
   SyncEvent,
   TaxMode,
   TaxRule,
@@ -122,6 +124,8 @@ export interface PosStateSnapshot {
   customers: Customer[];
   customerLedger: CustomerLedgerEntry[];
   suppliers: Supplier[];
+  supplierInvoices: SupplierInvoice[];
+  supplierPayments: SupplierPayment[];
   accounts: Account[];
   journalEntries: JournalEntry[];
   journalSeq: number;
@@ -163,6 +167,8 @@ function emptyState(): PosStateSnapshot {
     customers: [],
     customerLedger: [],
     suppliers: [],
+    supplierInvoices: [],
+    supplierPayments: [],
     accounts: [],
     journalEntries: [],
     journalSeq: 0,
@@ -1473,6 +1479,7 @@ export class PosRepository {
     actorId: string;
     supplierId: string;
     warehouseId: string;
+    receivedAt?: string;
     lines: readonly {
       productId: string;
       quantityScaled: number;
@@ -1481,7 +1488,7 @@ export class PosRepository {
       expiryDate?: string;
       serialNumbers?: readonly string[];
     }[];
-  }): { grnNo: string; totalCost: MinorUnits } {
+  }): { grnNo: string; totalCost: MinorUnits; invoiceId?: string } {
     return this.runInTransaction(() => {
       const actor = this.requireUser(params.actorId);
       assertPermission(actor, 'purchasing.manage');
@@ -1539,20 +1546,48 @@ export class PosRepository {
         totalCost = addMoney(totalCost, lineValue);
       }
 
+      let invoiceId: string | undefined;
       if (totalCost > 0) {
+        const ts = params.receivedAt ?? nowIso();
+        const invoiceDate = ts.slice(0, 10);
+        const dueDate = new Date(
+          new Date(`${invoiceDate}T00:00:00Z`).getTime() + supplier.paymentTermsDays * 86400000
+        )
+          .toISOString()
+          .slice(0, 10);
+
+        invoiceId = generateUuid();
+        this.state.supplierInvoices.push({
+          id: invoiceId,
+          businessId: business.id,
+          supplierId: supplier.id,
+          invoiceNo: grnNo,
+          sourceType: 'grn',
+          sourceId: grnId,
+          totalAmount: totalCost,
+          paidAmount: minor(0),
+          status: 'open',
+          invoiceDate,
+          dueDate,
+          notes: `Auto-generated from ${grnNo}`,
+          createdBy: actor.id,
+          createdAt: ts,
+        });
+
         this.postJournal({
           sourceType: 'grn',
           sourceId: grnId,
           description: `Goods receipt ${grnNo} from ${supplier.name}`,
           createdBy: actor.id,
+          postingDate: invoiceDate,
           lines: [
             { accountCode: '1200', debit: totalCost, credit: minor(0), currency: business.currency },
             { accountCode: '2000', debit: minor(0), credit: totalCost, currency: business.currency },
           ],
         });
       }
-      this.recordAuditAndSync(actor.id, 'grn.received', 'grn', grnId, { grnNo, totalCost });
-      return { grnNo, totalCost };
+      this.recordAuditAndSync(actor.id, 'grn.received', 'grn', grnId, { grnNo, totalCost, invoiceId });
+      return { grnNo, totalCost, invoiceId };
     });
   }
 
@@ -2622,6 +2657,253 @@ export class PosRepository {
         summaries.push({
           entityId: customer.id,
           entityName: customer.name,
+          current0To30: minor(b0),
+          days31To60: minor(b31),
+          days61To90: minor(b61),
+          over90Days: minor(b90),
+          totalOutstanding: minor(total),
+        });
+      }
+    }
+
+    return summaries;
+  }
+
+  // ---------------------------------------------------------------------------
+  // M7.6: Accounts Payable (Supplier Invoices, Payments & Aging)
+  // ---------------------------------------------------------------------------
+
+  createSupplierInvoice(params: {
+    actorId: string;
+    supplierId: string;
+    invoiceNo: string;
+    totalAmount: MinorUnits;
+    invoiceDate?: string;
+    dueDate?: string;
+    notes?: string;
+  }): SupplierInvoice {
+    return this.runInTransaction(() => {
+      const business = this.requireBusiness();
+      const actor = this.requireUser(params.actorId);
+      if (
+        !actor.permissions.includes('purchasing.manage') &&
+        !actor.permissions.includes('finance.reconcile')
+      ) {
+        assertPermission(actor, 'finance.reconcile');
+      }
+      const supplier = this.state.suppliers.find((s) => s.id === params.supplierId);
+      if (!supplier) throw new Error(`Supplier not found: ${params.supplierId}`);
+      const invoiceNo = assertNonEmpty(params.invoiceNo, 'supplierInvoice.invoiceNo');
+      if (
+        this.state.supplierInvoices.some(
+          (i) => i.supplierId === supplier.id && i.invoiceNo.toLowerCase() === invoiceNo.toLowerCase()
+        )
+      ) {
+        throw new Error(`Duplicate invoice number "${invoiceNo}" for supplier "${supplier.name}".`);
+      }
+      assertSafePositiveInt(params.totalAmount, 'supplierInvoice.totalAmount');
+
+      const ts = nowIso();
+      const invoiceDate = (params.invoiceDate ?? ts).slice(0, 10);
+      const dueDate =
+        params.dueDate?.slice(0, 10) ??
+        new Date(
+          new Date(`${invoiceDate}T00:00:00Z`).getTime() + supplier.paymentTermsDays * 86400000
+        )
+          .toISOString()
+          .slice(0, 10);
+
+      const invoice: SupplierInvoice = {
+        id: generateUuid(),
+        businessId: business.id,
+        supplierId: supplier.id,
+        invoiceNo,
+        sourceType: 'expense',
+        sourceId: generateUuid(),
+        totalAmount: params.totalAmount,
+        paidAmount: minor(0),
+        status: 'open',
+        invoiceDate,
+        dueDate,
+        notes: params.notes,
+        createdBy: actor.id,
+        createdAt: ts,
+      };
+      this.state.supplierInvoices.push(invoice);
+
+      this.postJournal({
+        sourceType: 'supplier_invoice',
+        sourceId: invoice.id,
+        description: `Supplier invoice ${invoiceNo} from ${supplier.name}`,
+        createdBy: actor.id,
+        postingDate: invoiceDate,
+        lines: [
+          { accountCode: '6000', debit: params.totalAmount, credit: minor(0), currency: business.currency },
+          { accountCode: '2000', debit: minor(0), credit: params.totalAmount, currency: business.currency },
+        ],
+      });
+
+      this.recordAuditAndSync(actor.id, 'ap.invoice_created', 'supplier_invoice', invoice.id, {
+        supplierId: supplier.id,
+        invoiceNo,
+        totalAmount: params.totalAmount,
+      });
+      return clone(invoice);
+    });
+  }
+
+  listSupplierInvoices(supplierId?: string): SupplierInvoice[] {
+    return clone(
+      this.state.supplierInvoices.filter((i) => !supplierId || i.supplierId === supplierId)
+    );
+  }
+
+  listSupplierPayments(supplierId?: string): SupplierPayment[] {
+    return clone(
+      this.state.supplierPayments.filter((p) => !supplierId || p.supplierId === supplierId)
+    );
+  }
+
+  getSupplierBalance(supplierId: string): MinorUnits {
+    let total = 0n;
+    for (const inv of this.state.supplierInvoices) {
+      if (inv.supplierId !== supplierId || inv.status === 'cancelled') continue;
+      total += BigInt(inv.totalAmount) - BigInt(inv.paidAmount);
+    }
+    return minor(Number(total));
+  }
+
+  recordSupplierPayment(params: {
+    actorId: string;
+    supplierId: string;
+    amount: MinorUnits;
+    paymentMethod: PaymentMethodType;
+    invoiceId?: string;
+    reference?: string;
+    paidAt?: string;
+  }): { payment: SupplierPayment; newBalance: MinorUnits } {
+    return this.runInTransaction(() => {
+      const business = this.requireBusiness();
+      const actor = this.requireUser(params.actorId);
+      if (
+        !actor.permissions.includes('purchasing.manage') &&
+        !actor.permissions.includes('finance.reconcile')
+      ) {
+        assertPermission(actor, 'finance.reconcile');
+      }
+      const supplier = this.state.suppliers.find((s) => s.id === params.supplierId);
+      if (!supplier) throw new Error(`Supplier not found: ${params.supplierId}`);
+      assertSafePositiveInt(params.amount, 'supplierPayment.amount');
+
+      const openBalance = this.getSupplierBalance(supplier.id);
+      if (params.amount > openBalance) {
+        throw new Error(
+          `Payment (${params.amount}) exceeds supplier open AP balance (${openBalance}).`
+        );
+      }
+
+      const candidates = this.state.supplierInvoices
+        .filter((i) => {
+          if (i.supplierId !== supplier.id) return false;
+          if (i.status === 'paid' || i.status === 'cancelled') return false;
+          if (params.invoiceId && i.id !== params.invoiceId) return false;
+          return true;
+        })
+        .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+
+      if (params.invoiceId && candidates.length === 0) {
+        throw new Error(`No open balance found on supplier invoice ${params.invoiceId}.`);
+      }
+
+      if (params.invoiceId) {
+        const target = candidates[0]!;
+        const targetOpen = subMoney(target.totalAmount, target.paidAmount);
+        if (params.amount > targetOpen) {
+          throw new Error(
+            `Payment (${params.amount}) exceeds invoice ${target.invoiceNo} open balance (${targetOpen}).`
+          );
+        }
+      }
+
+      let remaining = params.amount;
+      const allocatedInvoiceIds: string[] = [];
+      for (const inv of candidates) {
+        if (remaining <= 0) break;
+        const invOpen = subMoney(inv.totalAmount, inv.paidAmount);
+        const apply = remaining < invOpen ? remaining : invOpen;
+        inv.paidAmount = addMoney(inv.paidAmount, apply);
+        remaining = subMoney(remaining, apply);
+        inv.status = inv.paidAmount >= inv.totalAmount ? 'paid' : 'partially_paid';
+        allocatedInvoiceIds.push(inv.id);
+      }
+
+      const paidAt = params.paidAt ?? nowIso();
+      const payment: SupplierPayment = {
+        id: generateUuid(),
+        businessId: business.id,
+        supplierId: supplier.id,
+        amount: params.amount,
+        paymentMethod: params.paymentMethod,
+        reference: params.reference,
+        allocatedInvoiceIds,
+        paidAt,
+        createdBy: actor.id,
+      };
+      this.state.supplierPayments.push(payment);
+
+      const creditAccount = params.paymentMethod === 'cash' ? '1000' : '1020';
+      this.postJournal({
+        sourceType: 'supplier_payment',
+        sourceId: payment.id,
+        description: `AP payment to ${supplier.name}`,
+        createdBy: actor.id,
+        postingDate: paidAt.slice(0, 10),
+        lines: [
+          { accountCode: '2000', debit: params.amount, credit: minor(0), currency: business.currency },
+          { accountCode: creditAccount, debit: minor(0), credit: params.amount, currency: business.currency },
+        ],
+      });
+
+      const newBalance = this.getSupplierBalance(supplier.id);
+      this.recordAuditAndSync(actor.id, 'ap.payment_recorded', 'supplier', supplier.id, {
+        amount: params.amount,
+        method: params.paymentMethod,
+        allocatedInvoiceIds,
+        newBalance,
+      });
+      return { payment: clone(payment), newBalance };
+    });
+  }
+
+  getAccountsPayableAging(asOfDate: string = nowIso().slice(0, 10)): AgingBucketSummary[] {
+    const asOfMs = new Date(`${asOfDate}T00:00:00Z`).getTime();
+    const summaries: AgingBucketSummary[] = [];
+
+    for (const supplier of this.state.suppliers) {
+      let b0 = 0;
+      let b31 = 0;
+      let b61 = 0;
+      let b90 = 0;
+
+      for (const inv of this.state.supplierInvoices) {
+        if (inv.supplierId !== supplier.id || inv.status === 'paid' || inv.status === 'cancelled') {
+          continue;
+        }
+        const open = inv.totalAmount - inv.paidAmount;
+        if (open <= 0) continue;
+        const invMs = new Date(`${inv.invoiceDate}T00:00:00Z`).getTime();
+        const ageDays = Math.max(0, Math.floor((asOfMs - invMs) / 86400000));
+        if (ageDays <= 30) b0 += open;
+        else if (ageDays <= 60) b31 += open;
+        else if (ageDays <= 90) b61 += open;
+        else b90 += open;
+      }
+
+      const total = b0 + b31 + b61 + b90;
+      if (total > 0) {
+        summaries.push({
+          entityId: supplier.id,
+          entityName: supplier.name,
           current0To30: minor(b0),
           days31To60: minor(b31),
           days61To90: minor(b61),

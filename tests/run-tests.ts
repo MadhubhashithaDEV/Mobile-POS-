@@ -1285,6 +1285,108 @@ describe('M7.5 — Accounts Receivable (Customer Ledger, Collections & Aging)', 
   });
 });
 
+describe('M7.6 — Accounts Payable (Supplier Invoices, Payments & Aging)', () => {
+  it('auto-creates AP invoices on GRN, handles standalone bills, FIFO partial payments, aging buckets, and matches GL 2000', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Negombo Traders',
+      mode: 'retail',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Negombo',
+      branchCode: 'NEG',
+      registerName: 'R1',
+      deviceName: 'Phone',
+      platform: 'android',
+      openingCapital: parseMoney('100000.00'),
+    });
+
+    const supplier = repo.createSupplier({
+      name: 'Island Foods PLC',
+      paymentTermsDays: 30,
+    });
+    const prod = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'OIL-1L',
+      name: 'Coconut Oil 1L',
+      costPrice: parseMoney('500.00'),
+      basePrice: parseMoney('750.00'),
+    });
+
+    // GRN 1 (75 days ago relative to 2026-12-26): 10 units @ LKR 500 = LKR 5,000
+    const grn1 = repo.receiveGoods({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      warehouseId: setup.warehouse.id,
+      receivedAt: '2026-10-12T00:00:00Z',
+      lines: [{ productId: prod.id, quantityScaled: 10000, unitCost: parseMoney('500.00') }],
+    });
+    assert.ok(grn1.invoiceId);
+
+    // Standalone supplier invoice (10 days ago): LKR 3,000 utility/service bill
+    const inv2 = repo.createSupplierInvoice({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      invoiceNo: 'BILL-2026-09',
+      totalAmount: parseMoney('3000.00'),
+      invoiceDate: '2026-12-16',
+    });
+
+    // Duplicate invoice number rejected
+    assert.throws(() =>
+      repo.createSupplierInvoice({
+        actorId: setup.owner.id,
+        supplierId: supplier.id,
+        invoiceNo: 'BILL-2026-09',
+        totalAmount: parseMoney('1000.00'),
+      })
+    );
+
+    assert.equal(repo.getSupplierBalance(supplier.id), parseMoney('8000.00'));
+
+    // Aging: 3,000 current (0-30d), 5,000 (61-90d)
+    const aging = repo.getAccountsPayableAging('2026-12-26')[0]!;
+    assert.equal(aging.current0To30, parseMoney('3000.00'));
+    assert.equal(aging.days61To90, parseMoney('5000.00'));
+    assert.equal(aging.totalOutstanding, parseMoney('8000.00'));
+
+    // Overpayment rejected
+    assert.throws(() =>
+      repo.recordSupplierPayment({
+        actorId: setup.owner.id,
+        supplierId: supplier.id,
+        amount: parseMoney('9000.00'),
+        paymentMethod: 'cash',
+      })
+    );
+
+    // FIFO partial payment of LKR 6,200 -> settles grn1 (5,000) + pays 1,200 of inv2
+    const pay = repo.recordSupplierPayment({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      amount: parseMoney('6200.00'),
+      paymentMethod: 'cash',
+    });
+    assert.equal(pay.newBalance, parseMoney('1800.00'));
+    assert.deepEqual(pay.payment.allocatedInvoiceIds, [grn1.invoiceId!, inv2.id]);
+
+    const invs = repo.listSupplierInvoices(supplier.id);
+    assert.equal(invs.find((i) => i.id === grn1.invoiceId)!.status, 'paid');
+    assert.equal(invs.find((i) => i.id === inv2.id)!.status, 'partially_paid');
+    assert.equal(invs.find((i) => i.id === inv2.id)!.paidAmount, parseMoney('1200.00'));
+
+    // GL 2000 (Accounts Payable) credit balance === LKR 1,800.00
+    const tb = repo.getTrialBalance();
+    const bs = repo.getBalanceSheet();
+    assert.equal(tb.isBalanced, true);
+    assert.equal(bs.isBalanced, true);
+    assert.equal(tb.rows.find((r) => r.accountCode === '2000')!.netDebit, minor(-180000));
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

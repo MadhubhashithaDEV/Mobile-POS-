@@ -150,7 +150,7 @@ flowchart LR
 - [x] **M7.3** Implement Cash Sessions (`openCashSession` / `closeCashSession` with over/short variance journal posting).
 - [x] **M7.4** Implement Expense recording (`recordExpense`) with automatic journal posting.
 - [x] **M7.5** Implement Accounts Receivable (cumulative credit-limit enforcement, `customerLedger`, partial/FIFO `recordCustomerPayment`, GL `1100` reconciliation, `getAccountsReceivableAging`).
-- [ ] **M7.6** Implement Accounts Payable (supplier invoices, due dates, payment allocations, aging summary).
+- [x] **M7.6** Implement Accounts Payable (GRN-linked & standalone `supplierInvoices`, due dates, FIFO/targeted `recordSupplierPayment`, GL `2000` reconciliation, `getAccountsPayableAging`).
 - [ ] **M7.7** Implement Bank Accounts & Bank Reconciliation workflow (import/manual bank txns, match/reconcile).
 - [x] **M7.8** Implement Financial Statements engine: Trial Balance, Profit & Loss, and Balance Sheet (`computeTrialBalance`, `computeProfitAndLoss`, `computeBalanceSheet`). *(Cash Flow Statement pending.)*
 - [x] **M7.9** Implement Accounting Period Closing (`closeAccountingPeriod` blocking backdated posting).
@@ -164,8 +164,8 @@ flowchart LR
 - [x] **M8.1** Implement Supplier creation (`createSupplier`).
 - [ ] **M8.2** Implement Purchase Orders (draft, approved, partially received, received, cancelled).
 - [x] **M8.3** Implement Goods Received Notes (`receiveGoods` atomically updating stock, weighted-average cost & AP journal).
-- [ ] **M8.4** Implement Supplier Invoices & automatic AP / Inventory / GRNI journal posting.
-- [ ] **M8.5** Implement Supplier Payments (cash/bank, partial/full allocations against invoices).
+- [x] **M8.4** Implement Supplier Invoices & automatic AP / Inventory / Expense journal posting (auto-created on GRN + `createSupplierInvoice`).
+- [x] **M8.5** Implement Supplier Payments (cash/bank, partial/full FIFO or targeted invoice allocations via `recordSupplierPayment`).
 - [ ] **M8.6** Implement Supplier Returns (stock deduction + debit note/AP reversal journal).
 - [ ] **M8.7** Build Purchasing mobile UI screens and integration tests.
 

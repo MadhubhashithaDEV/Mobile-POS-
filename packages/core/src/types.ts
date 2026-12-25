@@ -554,6 +554,37 @@ export interface Supplier {
   createdAt: string;
 }
 
+export type SupplierInvoiceStatus = 'open' | 'partially_paid' | 'paid' | 'cancelled';
+
+export interface SupplierInvoice {
+  id: string;
+  businessId: string;
+  supplierId: string;
+  invoiceNo: string;
+  sourceType: 'grn' | 'expense';
+  sourceId: string;
+  totalAmount: MinorUnits;
+  paidAmount: MinorUnits;
+  status: SupplierInvoiceStatus;
+  invoiceDate: string; // YYYY-MM-DD
+  dueDate: string; // YYYY-MM-DD
+  notes?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface SupplierPayment {
+  id: string;
+  businessId: string;
+  supplierId: string;
+  amount: MinorUnits;
+  paymentMethod: PaymentMethodType;
+  reference?: string;
+  allocatedInvoiceIds: string[];
+  paidAt: string;
+  createdBy: string;
+}
+
 export interface SettlementLine {
   id: string;
   settlementId: string;
