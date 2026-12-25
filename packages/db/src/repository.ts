@@ -46,6 +46,8 @@ import type {
   Category,
   AgingBucketSummary,
   Customer,
+  CustomerAddress,
+  CustomerGroup,
   CustomerLedgerEntry,
   DefaultRoleName,
   DeviceRecord,
@@ -130,6 +132,7 @@ export interface PosStateSnapshot {
   batches: BatchRecord[];
   serialNumbers: SerialNumberRecord[];
   customers: Customer[];
+  customerGroups: CustomerGroup[];
   customerLedger: CustomerLedgerEntry[];
   suppliers: Supplier[];
   purchaseOrders: PurchaseOrder[];
@@ -178,6 +181,7 @@ function emptyState(): PosStateSnapshot {
     batches: [],
     serialNumbers: [],
     customers: [],
+    customerGroups: [],
     customerLedger: [],
     suppliers: [],
     purchaseOrders: [],
@@ -1451,25 +1455,165 @@ export class PosRepository {
   // M9: Customers & Suppliers (M8)
   // ---------------------------------------------------------------------------
 
+  // ---------------------------------------------------------------------------
+  // M9.1: Customers, Groups, Addresses & Credit Limits (M8 Suppliers below)
+  // ---------------------------------------------------------------------------
+
+  createCustomerGroup(params: {
+    actorId: string;
+    name: string;
+    discountBps?: number;
+  }): CustomerGroup {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'customers.manage');
+    const business = this.requireBusiness();
+    const name = assertNonEmpty(params.name, 'customerGroup.name');
+    if (this.state.customerGroups.some((g) => g.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error(`Customer group "${name}" already exists.`);
+    }
+    const discountBps = params.discountBps ?? 0;
+    assertSafeNonNegativeInt(discountBps, 'customerGroup.discountBps');
+    if (discountBps > 10000) {
+      throw new RangeError('Customer group discountBps cannot exceed 10000 (100%).');
+    }
+    const group: CustomerGroup = {
+      id: generateUuid(),
+      businessId: business.id,
+      name,
+      discountBps,
+      createdAt: nowIso(),
+    };
+    this.state.customerGroups.push(group);
+    return clone(group);
+  }
+
+  listCustomerGroups(): CustomerGroup[] {
+    return clone(this.state.customerGroups);
+  }
+
   createCustomer(params: {
     name: string;
     phone?: string;
     email?: string;
+    groupId?: string;
     creditLimit?: MinorUnits;
   }): Customer {
     const business = this.requireBusiness();
+    const phone = params.phone?.trim() || undefined;
+    if (phone && this.state.customers.some((c) => c.phone === phone)) {
+      throw new Error(`Customer with phone "${phone}" already exists.`);
+    }
+    if (params.groupId && !this.state.customerGroups.some((g) => g.id === params.groupId)) {
+      throw new Error(`Customer group not found: ${params.groupId}`);
+    }
+    const creditLimit = params.creditLimit ?? minor(0);
+    assertSafeNonNegativeInt(creditLimit, 'customer.creditLimit');
+
     const customer: Customer = {
       id: generateUuid(),
       businessId: business.id,
       name: assertNonEmpty(params.name, 'customer.name'),
-      phone: params.phone,
-      email: params.email,
-      creditLimit: params.creditLimit ?? minor(0),
+      phone,
+      email: params.email?.trim() || undefined,
+      groupId: params.groupId,
+      addresses: [],
+      creditLimit,
       loyaltyPoints: 0,
       createdAt: nowIso(),
     };
     this.state.customers.push(customer);
     return customer;
+  }
+
+  updateCustomer(params: {
+    actorId: string;
+    customerId: string;
+    name?: string;
+    phone?: string;
+    email?: string;
+    groupId?: string;
+    creditLimit?: MinorUnits;
+  }): Customer {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'customers.manage');
+    const customer = this.state.customers.find((c) => c.id === params.customerId);
+    if (!customer) throw new Error(`Customer not found: ${params.customerId}`);
+
+    if (params.name !== undefined) {
+      customer.name = assertNonEmpty(params.name, 'customer.name');
+    }
+    if (params.phone !== undefined) {
+      const nextPhone = params.phone.trim() || undefined;
+      if (
+        nextPhone &&
+        this.state.customers.some((c) => c.id !== customer.id && c.phone === nextPhone)
+      ) {
+        throw new Error(`Customer with phone "${nextPhone}" already exists.`);
+      }
+      customer.phone = nextPhone;
+    }
+    if (params.email !== undefined) {
+      customer.email = params.email.trim() || undefined;
+    }
+    if (params.groupId !== undefined) {
+      if (params.groupId && !this.state.customerGroups.some((g) => g.id === params.groupId)) {
+        throw new Error(`Customer group not found: ${params.groupId}`);
+      }
+      customer.groupId = params.groupId || undefined;
+    }
+    if (params.creditLimit !== undefined) {
+      assertSafeNonNegativeInt(params.creditLimit, 'customer.creditLimit');
+      customer.creditLimit = params.creditLimit;
+    }
+    this.recordAuditAndSync(actor.id, 'customer.updated', 'customer', customer.id, {
+      name: customer.name,
+      groupId: customer.groupId,
+      creditLimit: customer.creditLimit,
+    });
+    return clone(customer);
+  }
+
+  addCustomerAddress(params: {
+    actorId: string;
+    customerId: string;
+    label: string;
+    addressLine: string;
+    isDefault?: boolean;
+  }): CustomerAddress {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'customers.manage');
+    const customer = this.state.customers.find((c) => c.id === params.customerId);
+    if (!customer) throw new Error(`Customer not found: ${params.customerId}`);
+    if (!customer.addresses) customer.addresses = [];
+    if (params.isDefault) {
+      for (const a of customer.addresses) a.isDefault = false;
+    }
+    const address: CustomerAddress = {
+      id: generateUuid(),
+      customerId: customer.id,
+      label: assertNonEmpty(params.label, 'address.label'),
+      addressLine: assertNonEmpty(params.addressLine, 'address.addressLine'),
+      isDefault: Boolean(params.isDefault || customer.addresses.length === 0),
+    };
+    customer.addresses.push(address);
+    return clone(address);
+  }
+
+  listCustomers(): Customer[] {
+    return clone(this.state.customers);
+  }
+
+  searchCustomers(query: string): Customer[] {
+    const q = query.trim().toLowerCase();
+    if (!q) return this.listCustomers();
+    return clone(
+      this.state.customers.filter(
+        (c) =>
+          c.name.toLowerCase().includes(q) ||
+          (c.phone?.toLowerCase().includes(q) ?? false) ||
+          (c.email?.toLowerCase().includes(q) ?? false)
+      )
+    );
   }
 
   createSupplier(params: {
@@ -1857,11 +2001,25 @@ export class PosRepository {
         assertPermission(cashier, 'sales.discount');
       }
 
+      // Apply configured customer-group discount automatically when no explicit cart discount was set
+      let effectiveDiscountType = input.cartDiscountType;
+      let effectiveDiscountValue = input.cartDiscountValue;
+      if (!effectiveDiscountValue && input.customerId) {
+        const cust = this.state.customers.find((c) => c.id === input.customerId);
+        const group = cust?.groupId
+          ? this.state.customerGroups.find((g) => g.id === cust.groupId)
+          : undefined;
+        if (group && group.discountBps > 0) {
+          effectiveDiscountType = 'bps';
+          effectiveDiscountValue = group.discountBps;
+        }
+      }
+
       const pricing = calculateCartPricing(
         pricingInputs,
         settings.taxMode,
-        input.cartDiscountType,
-        input.cartDiscountValue
+        effectiveDiscountType,
+        effectiveDiscountValue
       );
 
       // Validate payment allocations strictly

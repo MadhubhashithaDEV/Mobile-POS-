@@ -174,7 +174,7 @@ flowchart LR
 ## Milestone 9 — CRM, Loyalty & Workforce
 **Goal:** Customer relationships, credit/loyalty, staff management, and approval governance.
 
-- [ ] **M9.1** Implement Customer CRUD, addresses, groups, credit limits, and credit-limit enforcement at checkout.
+- [x] **M9.1** Implement Customer CRUD, addresses, groups with default bps discounts, credit-limit management, and cumulative credit-limit enforcement at checkout (`createCustomerGroup`, `createCustomer`, `updateCustomer`, `addCustomerAddress`, `searchCustomers`, auto group discount).
 - [ ] **M9.2** Implement Loyalty Programs, rules, points accrual on sale, redemption at checkout, and ledger history.
 - [ ] **M9.3** Implement Gift Cards (issuance, balance check, redemption, liability journal entry).
 - [ ] **M9.4** Implement Promotions & Coupons engine (rule evaluation, redemption tracking).

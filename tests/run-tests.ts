@@ -1732,6 +1732,104 @@ describe('M8.6 — Supplier Returns & Debit Notes', () => {
   });
 });
 
+describe('M9.1 — Customer CRUD, Groups, Addresses & Group Discounts', () => {
+  it('supports groups, duplicate-phone guard, updates, multiple addresses, search, and auto group discount at checkout', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Colombo Fashion',
+      mode: 'retail',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Colombo',
+      branchCode: 'CF',
+      registerName: 'R1',
+      deviceName: 'Phone',
+      platform: 'android',
+    });
+    const cashier = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Nethmi',
+      username: 'nethmi',
+      pin: '1111',
+      role: 'cashier',
+    });
+
+    const vip = repo.createCustomerGroup({
+      actorId: setup.owner.id,
+      name: 'VIP Members',
+      discountBps: 1000, // 10%
+    });
+    assert.equal(repo.listCustomerGroups().length, 1);
+
+    const cust = repo.createCustomer({
+      name: 'Kavindi Silva',
+      phone: '0771234567',
+      email: 'kavindi@example.lk',
+      groupId: vip.id,
+      creditLimit: parseMoney('20000.00'),
+    });
+    assert.throws(() =>
+      repo.createCustomer({ name: 'Duplicate Phone', phone: '0771234567' })
+    );
+
+    const addr1 = repo.addCustomerAddress({
+      actorId: setup.owner.id,
+      customerId: cust.id,
+      label: 'Home',
+      addressLine: '12 Galle Rd, Colombo 03',
+    });
+    assert.equal(addr1.isDefault, true);
+    const addr2 = repo.addCustomerAddress({
+      actorId: setup.owner.id,
+      customerId: cust.id,
+      label: 'Office',
+      addressLine: '45 Union Pl, Colombo 02',
+      isDefault: true,
+    });
+    assert.equal(addr2.isDefault, true);
+
+    repo.updateCustomer({
+      actorId: setup.owner.id,
+      customerId: cust.id,
+      creditLimit: parseMoney('35000.00'),
+    });
+    assert.equal(repo.searchCustomers('0771234567')[0]!.creditLimit, parseMoney('35000.00'));
+    assert.equal(repo.searchCustomers('kavindi')[0]!.addresses!.length, 2);
+
+    const item = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'SHIRT-1',
+      name: 'Cotton Shirt',
+      costPrice: parseMoney('1000.00'),
+      basePrice: parseMoney('2000.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: item.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 10000,
+      unitCost: parseMoney('1000.00'),
+    });
+
+    // Cashier (without ad-hoc sales.discount) completes sale; VIP 10% group discount applies automatically!
+    const sale = repo.completeSale({
+      cashierId: cashier.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      customerId: cust.id,
+      lines: [{ productId: item.id, quantityScaled: 1000 }],
+      payments: [{ method: 'cash', amount: parseMoney('1800.00'), isVerified: true }],
+    });
+    assert.equal(sale.subtotal, parseMoney('2000.00'));
+    assert.equal(sale.discountTotal, parseMoney('200.00'));
+    assert.equal(sale.grandTotal, parseMoney('1800.00'));
+    assert.equal(repo.getTrialBalance().isBalanced, true);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

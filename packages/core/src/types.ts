@@ -334,12 +334,30 @@ export interface SerialNumberRecord {
   updatedAt: string;
 }
 
+export interface CustomerGroup {
+  id: string;
+  businessId: string;
+  name: string;
+  discountBps: BasisPoints;
+  createdAt: string;
+}
+
+export interface CustomerAddress {
+  id: string;
+  customerId: string;
+  label: string;
+  addressLine: string;
+  isDefault: boolean;
+}
+
 export interface Customer {
   id: string;
   businessId: string;
   name: string;
   phone?: string;
   email?: string;
+  groupId?: string;
+  addresses?: CustomerAddress[];
   creditLimit: MinorUnits;
   loyaltyPoints: number;
   createdAt: string;
