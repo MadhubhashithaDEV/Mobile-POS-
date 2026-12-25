@@ -42,6 +42,7 @@ import {
   renderReceiptToEscPos,
 } from '../packages/hardware/src';
 import { en, si, t, ta, type TranslationKey } from '../packages/i18n/src';
+import { DARK_THEME, LIGHT_THEME, wcagContrastRatio } from '../packages/ui/src/tokens';
 
 describe('M1.3 — Integer minor-unit LKR money math', () => {
   it('avoids floating-point drift on 0.10 + 0.20 === 0.30', () => {
@@ -960,6 +961,225 @@ describe('M3.7 — Batch, Expiry Date & Serial Number Tracking', () => {
     });
     assert.equal(repo.listSerials(phone.id, 'in_stock').length, 1);
     assert.equal(repo.listSerials(phone.id, 'sold').length, 1);
+  });
+});
+
+describe('M6.7 — Payment Reconciliation & Settlement Recording', () => {
+  it('settles pending digital payments with MDR fees, updates split/pending sales, rejects duplicates/RBAC, and balances ledger', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Galle Cafe',
+      mode: 'cafe',
+      language: 'en',
+      taxMode: 'none',
+      allowCreditSales: true,
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Galle Fort',
+      branchCode: 'GL',
+      registerName: 'R1',
+      deviceName: 'iPad',
+      platform: 'ios',
+    });
+    const cashier = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Amaya',
+      username: 'amaya',
+      pin: '2222',
+      role: 'cashier',
+    });
+    const customer = repo.createCustomer({ name: 'Dilshan', creditLimit: parseMoney('50000.00') });
+    const item = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'COF-1',
+      name: 'Iced Coffee',
+      costPrice: parseMoney('250.00'),
+      basePrice: parseMoney('1000.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: item.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 50000,
+      unitCost: parseMoney('250.00'),
+    });
+
+    // Sale 1: Full pending LANKAQR (LKR 5,000)
+    const qrSale = repo.completeSale({
+      cashierId: cashier.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      customerId: customer.id,
+      lines: [{ productId: item.id, quantityScaled: 5000 }],
+      payments: [{ method: 'lankaqr', amount: parseMoney('5000.00'), reference: 'LQR-101', isVerified: false }],
+    });
+    assert.equal(qrSale.status, 'pending_payment');
+
+    // Sale 2: Split payment Cash (LKR 2,000 verified) + Bank Transfer (LKR 3,000 pending)
+    const splitSale = repo.completeSale({
+      cashierId: cashier.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      lines: [{ productId: item.id, quantityScaled: 5000 }],
+      payments: [
+        { method: 'cash', amount: parseMoney('2000.00'), isVerified: true },
+        { method: 'bank_transfer', amount: parseMoney('3000.00'), reference: 'BT-202', isVerified: false },
+      ],
+    });
+    assert.equal(splitSale.status, 'partially_paid');
+
+    // Sale 3: Customer credit (should NOT appear in acquirer pending list or settle here)
+    const creditSale = repo.completeSale({
+      cashierId: cashier.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      customerId: customer.id,
+      lines: [{ productId: item.id, quantityScaled: 2000 }],
+      payments: [{ method: 'customer_credit', amount: parseMoney('2000.00'), isVerified: false }],
+    });
+
+    const pendingList = repo.listPendingPayments();
+    assert.equal(pendingList.length, 2);
+
+    const qrTxnId = qrSale.payments[0]!.paymentTransactionId;
+    const btTxnId = splitSale.payments[1]!.paymentTransactionId;
+    const creditTxnId = creditSale.payments[0]!.paymentTransactionId;
+
+    // Cashier lacks finance.reconcile
+    assert.throws(() =>
+      repo.recordSettlement({
+        actorId: cashier.id,
+        providerId: 'acquirer-lk',
+        settlementReference: 'SET-001',
+        lines: [{ paymentTransactionId: qrTxnId }],
+      })
+    );
+
+    // Reject customer_credit in acquirer settlement
+    assert.throws(() =>
+      repo.recordSettlement({
+        actorId: setup.owner.id,
+        providerId: 'acquirer-lk',
+        settlementReference: 'SET-CREDIT',
+        lines: [{ paymentTransactionId: creditTxnId }],
+      })
+    );
+
+    // Reject duplicate payment txn in same batch or fee > gross
+    assert.throws(() =>
+      repo.recordSettlement({
+        actorId: setup.owner.id,
+        providerId: 'acquirer-lk',
+        settlementReference: 'SET-DUP',
+        lines: [{ paymentTransactionId: qrTxnId }, { paymentTransactionId: qrTxnId }],
+      })
+    );
+    assert.throws(() =>
+      repo.recordSettlement({
+        actorId: setup.owner.id,
+        providerId: 'acquirer-lk',
+        settlementReference: 'SET-FEE',
+        lines: [{ paymentTransactionId: qrTxnId, feeAmount: parseMoney('6000.00') }],
+      })
+    );
+
+    // Valid settlement: LKR 5,000 QR (LKR 75 fee) + LKR 3,000 bank transfer (LKR 0 fee)
+    const settlement = repo.recordSettlement({
+      actorId: setup.owner.id,
+      providerId: 'commercial-bank-lk',
+      settlementReference: 'SET-2026-001',
+      lines: [
+        { paymentTransactionId: qrTxnId, feeAmount: parseMoney('75.00') },
+        { paymentTransactionId: btTxnId, feeAmount: minor(0) },
+      ],
+    });
+    assert.equal(settlement.grossAmount, parseMoney('8000.00'));
+    assert.equal(settlement.feeAmount, parseMoney('75.00'));
+    assert.equal(settlement.netAmount, parseMoney('7925.00'));
+    assert.equal(repo.listPendingPayments().length, 0);
+
+    // Duplicate settlement reference and re-settling verified txn rejected
+    assert.throws(() =>
+      repo.recordSettlement({
+        actorId: setup.owner.id,
+        providerId: 'commercial-bank-lk',
+        settlementReference: 'SET-2026-001',
+        lines: [{ paymentTransactionId: qrTxnId }],
+      })
+    );
+    assert.throws(() =>
+      repo.recordSettlement({
+        actorId: setup.owner.id,
+        providerId: 'commercial-bank-lk',
+        settlementReference: 'SET-2026-002',
+        lines: [{ paymentTransactionId: qrTxnId }],
+      })
+    );
+
+    // Both sales now completed with zero balance due; loyalty accrued for customer on qrSale (50 pts)
+    const snap = repo.getSnapshot();
+    const updatedQr = snap.sales.find((s) => s.id === qrSale.id)!;
+    const updatedSplit = snap.sales.find((s) => s.id === splitSale.id)!;
+    assert.equal(updatedQr.status, 'completed');
+    assert.equal(updatedQr.balanceDue, minor(0));
+    assert.equal(updatedSplit.status, 'completed');
+    assert.equal(updatedSplit.balanceDue, minor(0));
+    assert.equal(snap.customers.find((c) => c.id === customer.id)!.loyaltyPoints, 50);
+
+    // Failed pending QR leaves sale unpaid with balance intact
+    const failedSale = repo.completeSale({
+      cashierId: cashier.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      lines: [{ productId: item.id, quantityScaled: 1000 }],
+      payments: [{ method: 'lankaqr', amount: parseMoney('1000.00'), isVerified: false }],
+    });
+    const afterFail = repo.markPendingPaymentFailed({
+      actorId: setup.owner.id,
+      paymentTransactionId: failedSale.payments[0]!.paymentTransactionId,
+      reason: 'QR expired before payment',
+    });
+    assert.equal(afterFail.payments[0]!.state, 'FAILED');
+    assert.equal(afterFail.balanceDue, parseMoney('1000.00'));
+
+    // Trial balance & clearing account zeroed out cleanly
+    const tb = repo.getTrialBalance();
+    const bs = repo.getBalanceSheet();
+    assert.equal(tb.isBalanced, true);
+    assert.equal(bs.isBalanced, true);
+    const bankRow = tb.rows.find((r) => r.accountCode === '1020')!;
+    const feeRow = tb.rows.find((r) => r.accountCode === '6100')!;
+    assert.equal(bankRow.netDebit, parseMoney('7925.00'));
+    assert.equal(feeRow.netDebit, parseMoney('75.00'));
+  });
+});
+
+describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
+  it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
+    for (const [name, theme] of [
+      ['LIGHT_THEME', LIGHT_THEME],
+      ['DARK_THEME', DARK_THEME],
+    ] as const) {
+      const pairs: [string, string, string][] = [
+        ['textPrimary on background', theme.textPrimary, theme.background],
+        ['textPrimary on surface', theme.textPrimary, theme.surface],
+        ['textSecondary on background', theme.textSecondary, theme.background],
+        ['textSecondary on surface', theme.textSecondary, theme.surface],
+        ['onPrimary on primary', theme.onPrimary, theme.primary],
+        ['onSuccess on success', theme.onSuccess, theme.success],
+        ['onWarning on warning', theme.onWarning, theme.warning],
+        ['onDanger on danger', theme.onDanger, theme.danger],
+        ['offlineBadgeText on offlineBadgeBg', theme.offlineBadgeText, theme.offlineBadgeBg],
+      ];
+      for (const [label, fg, bg] of pairs) {
+        const ratio = wcagContrastRatio(fg, bg);
+        assert.ok(
+          ratio >= 4.5,
+          `${name} ${label} (${fg} on ${bg}) contrast ${ratio.toFixed(2)} is below 4.5:1`
+        );
+      }
+    }
   });
 });
 

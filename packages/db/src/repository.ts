@@ -63,6 +63,8 @@ import type {
   SaleReturn,
   SaleReturnItem,
   SerialNumberRecord,
+  Settlement,
+  SettlementLine,
   StockBalance,
   StockCount,
   StockCountLine,
@@ -122,6 +124,7 @@ export interface PosStateSnapshot {
   journalSeq: number;
   sales: Sale[];
   saleReturns: SaleReturn[];
+  settlements: Settlement[];
   heldOrders: HeldOrder[];
   activeCart: CartLineInput[];
   cashSessions: CashSession[];
@@ -161,6 +164,7 @@ function emptyState(): PosStateSnapshot {
     journalSeq: 0,
     sales: [],
     saleReturns: [],
+    settlements: [],
     heldOrders: [],
     activeCart: [],
     cashSessions: [],
@@ -2125,6 +2129,273 @@ export class PosRepository {
       });
       original.status = 'reversed';
       return reversal;
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // M6.7: Payment Reconciliation & Settlement Recording
+  // ---------------------------------------------------------------------------
+
+  listPendingPayments(): {
+    saleId: string;
+    receiptNo: string;
+    paymentTransactionId: string;
+    method: PaymentMethodType;
+    amount: MinorUnits;
+    reference?: string;
+    offlineTerminalApproval: boolean;
+    createdAt: string;
+  }[] {
+    const results: {
+      saleId: string;
+      receiptNo: string;
+      paymentTransactionId: string;
+      method: PaymentMethodType;
+      amount: MinorUnits;
+      reference?: string;
+      offlineTerminalApproval: boolean;
+      createdAt: string;
+    }[] = [];
+    for (const sale of this.state.sales) {
+      for (const sp of sale.payments) {
+        if (sp.state === 'PENDING' && sp.method !== 'customer_credit') {
+          results.push({
+            saleId: sale.id,
+            receiptNo: sale.receiptNo,
+            paymentTransactionId: sp.paymentTransactionId,
+            method: sp.method,
+            amount: sp.amount,
+            reference: sp.reference,
+            offlineTerminalApproval: sp.offlineTerminalApproval,
+            createdAt: sale.createdAt,
+          });
+        }
+      }
+    }
+    return results;
+  }
+
+  listSettlements(): Settlement[] {
+    return clone(this.state.settlements);
+  }
+
+  markPendingPaymentFailed(params: {
+    actorId: string;
+    paymentTransactionId: string;
+    reason: string;
+  }): Sale {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'finance.reconcile');
+      const reason = assertNonEmpty(params.reason, 'failure.reason');
+
+      for (const sale of this.state.sales) {
+        const sp = sale.payments.find((p) => p.paymentTransactionId === params.paymentTransactionId);
+        if (!sp) continue;
+        if (sp.method === 'customer_credit') {
+          throw new Error('Customer credit payments cannot be marked failed via acquirer reconciliation.');
+        }
+        sp.state = transitionPaymentState(sp.state, 'FAILED', {
+          method: sp.method,
+          source: 'bank_reconcile',
+        });
+        sale.pendingPaymentTotal = subMoney(sale.pendingPaymentTotal, sp.amount);
+        this.recordAuditAndSync(actor.id, 'payment.failed', 'sale', sale.id, {
+          paymentTransactionId: sp.paymentTransactionId,
+          method: sp.method,
+          amount: sp.amount,
+          reason,
+        });
+        return clone(sale);
+      }
+      throw new Error(`Payment transaction not found: ${params.paymentTransactionId}`);
+    });
+  }
+
+  recordSettlement(params: {
+    actorId: string;
+    providerId: string;
+    settlementReference: string;
+    lines: readonly { paymentTransactionId: string; feeAmount?: MinorUnits }[];
+    settledAt?: string;
+  }): Settlement {
+    return this.runInTransaction(() => {
+      const business = this.requireBusiness();
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'finance.reconcile');
+
+      const providerId = assertNonEmpty(params.providerId, 'settlement.providerId');
+      const settlementReference = assertNonEmpty(
+        params.settlementReference,
+        'settlement.settlementReference'
+      );
+      if (
+        this.state.settlements.some(
+          (s) => s.settlementReference.toLowerCase() === settlementReference.toLowerCase()
+        )
+      ) {
+        throw new Error(`Duplicate settlement reference: ${settlementReference}`);
+      }
+      if (params.lines.length === 0) {
+        throw new Error('Settlement must include at least one payment transaction.');
+      }
+
+      const seenTxnIds = new Set<string>();
+      const settlementId = generateUuid();
+      const settledLines: SettlementLine[] = [];
+      let grossTotal = minor(0);
+      let feeTotal = minor(0);
+
+      for (const req of params.lines) {
+        if (seenTxnIds.has(req.paymentTransactionId)) {
+          throw new Error(`Duplicate paymentTransactionId in settlement: ${req.paymentTransactionId}`);
+        }
+        seenTxnIds.add(req.paymentTransactionId);
+
+        let matchedSale: Sale | undefined;
+        let matchedPayment: SalePayment | undefined;
+        for (const sale of this.state.sales) {
+          const sp = sale.payments.find((p) => p.paymentTransactionId === req.paymentTransactionId);
+          if (sp) {
+            matchedSale = sale;
+            matchedPayment = sp;
+            break;
+          }
+        }
+        if (!matchedSale || !matchedPayment) {
+          throw new Error(`Payment transaction not found: ${req.paymentTransactionId}`);
+        }
+        if (matchedPayment.method === 'customer_credit') {
+          throw new Error(
+            'Customer credit payments must be settled via Accounts Receivable collection, not acquirer settlement.'
+          );
+        }
+        if (matchedPayment.state !== 'PENDING') {
+          throw new Error(
+            `Payment transaction ${req.paymentTransactionId} is not PENDING (current: ${matchedPayment.state}).`
+          );
+        }
+
+        const fee = req.feeAmount ?? minor(0);
+        assertSafeNonNegativeInt(fee, 'settlementLine.feeAmount');
+        if (fee > matchedPayment.amount) {
+          throw new Error(
+            `Fee (${fee}) cannot exceed gross payment amount (${matchedPayment.amount}).`
+          );
+        }
+        const net = subMoney(matchedPayment.amount, fee);
+
+        const prevStatus = matchedSale.status;
+        matchedPayment.state = transitionPaymentState(matchedPayment.state, 'VERIFIED', {
+          method: matchedPayment.method,
+          verifiedByProvider: true,
+          source: 'bank_reconcile',
+        });
+
+        matchedSale.paidVerifiedTotal = addMoney(matchedSale.paidVerifiedTotal, matchedPayment.amount);
+        matchedSale.pendingPaymentTotal = subMoney(matchedSale.pendingPaymentTotal, matchedPayment.amount);
+        matchedSale.balanceDue = subMoney(matchedSale.grandTotal, matchedSale.paidVerifiedTotal);
+        if (
+          matchedSale.status !== 'refunded' &&
+          matchedSale.status !== 'partially_refunded' &&
+          matchedSale.status !== 'voided'
+        ) {
+          matchedSale.status =
+            matchedSale.balanceDue === 0
+              ? 'completed'
+              : matchedSale.paidVerifiedTotal > 0
+                ? 'partially_paid'
+                : 'pending_payment';
+        }
+
+        // Accrue loyalty points once sale finishes transitioning to completed
+        if (
+          prevStatus !== 'completed' &&
+          matchedSale.status === 'completed' &&
+          matchedSale.customerId
+        ) {
+          const customer = this.state.customers.find((c) => c.id === matchedSale!.customerId);
+          if (customer) {
+            customer.loyaltyPoints += Math.floor(matchedSale.grandTotal / 10000);
+          }
+        }
+
+        grossTotal = addMoney(grossTotal, matchedPayment.amount);
+        feeTotal = addMoney(feeTotal, fee);
+
+        settledLines.push({
+          id: generateUuid(),
+          settlementId,
+          saleId: matchedSale.id,
+          paymentTransactionId: matchedPayment.paymentTransactionId,
+          method: matchedPayment.method,
+          grossAmount: matchedPayment.amount,
+          feeAmount: fee,
+          netAmount: net,
+        });
+      }
+
+      const netTotal = subMoney(grossTotal, feeTotal);
+      const journalLines: JournalLineInput[] = [];
+      if (netTotal > 0) {
+        journalLines.push({
+          accountCode: '1020',
+          debit: netTotal,
+          credit: minor(0),
+          currency: business.currency,
+          memo: `Bank settlement ${settlementReference}`,
+        });
+      }
+      if (feeTotal > 0) {
+        journalLines.push({
+          accountCode: '6100',
+          debit: feeTotal,
+          credit: minor(0),
+          currency: business.currency,
+          memo: `Processing fees ${settlementReference}`,
+        });
+      }
+      journalLines.push({
+        accountCode: '1030',
+        debit: minor(0),
+        credit: grossTotal,
+        currency: business.currency,
+        memo: `Clear pending digital payments ${settlementReference}`,
+      });
+
+      this.postJournal({
+        sourceType: 'settlement',
+        sourceId: settlementId,
+        description: `Settlement ${settlementReference} (${providerId})`,
+        createdBy: actor.id,
+        postingDate: params.settledAt?.slice(0, 10),
+        lines: journalLines,
+      });
+
+      const settlement: Settlement = {
+        id: settlementId,
+        businessId: business.id,
+        providerId,
+        settlementReference,
+        currency: business.currency,
+        grossAmount: grossTotal,
+        feeAmount: feeTotal,
+        netAmount: netTotal,
+        status: 'settled',
+        lines: settledLines,
+        settledAt: params.settledAt ?? nowIso(),
+        recordedBy: actor.id,
+      };
+      this.state.settlements.push(settlement);
+
+      this.recordAuditAndSync(actor.id, 'settlement.recorded', 'settlement', settlementId, {
+        settlementReference,
+        providerId,
+        grossAmount: grossTotal,
+        feeAmount: feeTotal,
+        netAmount: netTotal,
+      });
+      return clone(settlement);
     });
   }
 

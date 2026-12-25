@@ -3,7 +3,8 @@
 > **Source of Truth:** [Plan.md](./Plan.md)  
 > **Product:** All-in-One Offline-First Mobile POS — Sri Lanka (`LKR`, English / Sinhala / Tamil)  
 > **Stack:** Expo (pinned stable) + React Native + TypeScript + Expo Router + NativeWind + Zustand + TanStack Query + Expo SQLite + Zod + Jest + Maestro  
-> **Architecture:** Local-first modular monolith (single-device SQLite is authoritative; cloud sync & backend are optional)
+> **Architecture:** Local-first modular monolith (single-device SQLite is authoritative; cloud sync & backend are optional)  
+> **UI/UX Standard:** All mobile UI/UX tasks follow the `ui-ux-pro-max` skill's App UI Common Rules & Pre-Delivery Checklist (semantic light/dark tokens with ≥4.5:1 contrast, ≥44pt iOS / ≥48dp Android touch targets, 4/8dp spacing rhythm, vector-only icons with zero emoji controls, safe-area compliance, explicit accessibility roles/labels/states, non-shifting press states, and EN/SI/TA script-safe typography).
 
 ---
 
@@ -88,7 +89,7 @@ flowchart LR
 - [x] **M3.5** Implement inventory costing engine (weighted-average cost recalculation via BigInt intermediates).
 - [x] **M3.6** Implement Stock Adjustments, Stock Counts (count → variance → post adjustment), and Stock Transfers between warehouses (`createWarehouse`, `adjustStock`, `createStockCount`, `recordStockCountLines`, `postStockCount`, `cancelStockCount`, `transferStock`).
 - [x] **M3.7** Implement Batch, Expiry Date, and Serial Number tracking workflows (mandatory batch/serial on receive & GRN, FEFO auto-allocation skipping expired stock, expiry alerts, recall traceability, multi-batch/partial-serial restock refunds).
-- [~] **M3.8** Build mobile UI screen for stock overview (`inventory.tsx`); editors, category UI, and movement history screens pending.
+- [x] **M3.8** Build mobile UI screens for Products (search, category filter, stock badges, create product modal), Categories (list/create), Stock Adjustments (warehouse, signed delta, reason), and Stock Movement history (`inventory.tsx` + `PosPrimitives.tsx` using `ui-ux-pro-max` standards; WCAG `≥4.5:1` contrast & EN/SI/TA parity verified). *(Device render requires `npm install` online.)*
 - [x] **M3.9** Automated tests covering price lists, stock balance vs. movement sums, adjustments, count→variance→post, transfers, barcode lookup, weighted-average costing, and negative-stock policy enforcement.
 
 **Milestone 3 Exit Criteria:** Products, barcodes, variants, units, and multi-warehouse inventory operate accurately offline and pass all invariant tests.
@@ -136,7 +137,7 @@ flowchart LR
 - [x] **M6.4** Implement `LankaQrProvider` interface, draft payload builder, and `MockLankaQrProvider` tested across PENDING → VERIFIED lifecycle.
 - [~] **M6.5** Implement NFC/Card adapter contracts (`MockNfcService.isBankCardAcceptanceCertified === false`, zero PAN/CVV storage).
 - [~] **M6.6** Implement `TerminalService` interface & `MockTerminalService` explicitly flagging offline approvals (`offlineTerminalApproval: true`).
-- [ ] **M6.7** Implement Payment Reconciliation & Settlement recording (`settlements`, `settlement_lines`, fee journal posting).
+- [x] **M6.7** Implement Payment Reconciliation & Settlement recording (`recordSettlement`, `markPendingPaymentFailed`, `listPendingPayments`, `listSettlements`, MDR fee posting to `6100`, clearing `1030 → 1020`, duplicate/RBAC guards, split & loyalty updates).
 - [ ] `[!]` **M6.8** Complete real Sri Lankan bank/acquirer merchant onboarding, LANKAQR certification, CBSL-licensed card/SoftPOS provider SDK integration, and physical terminal certification.
 
 ---
@@ -227,7 +228,7 @@ flowchart LR
 |---|---|---|
 | M1 | Project Foundation & Architecture Blueprint | Complete (native `npm install` pending online) |
 | M2 | Local DB, Auth & Core Accounting Primitives | Core Complete & Tested (16-domain SQL + Repo) |
-| M3 | Product Catalog & Inventory Engine | Engine Complete & Tested (UI editors in M3.8 pending) |
+| M3 | Product Catalog & Inventory Engine | Complete & Tested (Device render pending `npm install`) |
 | M4 | Offline POS Checkout Engine | Core Complete & Tested (Atomic sale/refund/receipt) |
 | M5 | Printing & Peripheral Hardware Abstraction | Core Complete & Tested (Physical BT matrix `[!]`) |
 | M6 | Payment Orchestration & Provider Adapters | Core/Mocks Complete (Real acquirers `[!]`) |

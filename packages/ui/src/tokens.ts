@@ -22,6 +22,7 @@ export interface ThemeColors {
   onDanger: string;
   offlineBadgeBg: string;
   offlineBadgeText: string;
+  scrim: string;
 }
 
 export const LIGHT_THEME: ThemeColors = {
@@ -42,6 +43,7 @@ export const LIGHT_THEME: ThemeColors = {
   onDanger: '#FFFFFF',
   offlineBadgeBg: '#FEF3C7',
   offlineBadgeText: '#78350F',
+  scrim: 'rgba(15, 23, 42, 0.55)',
 };
 
 export const DARK_THEME: ThemeColors = {
@@ -62,6 +64,7 @@ export const DARK_THEME: ThemeColors = {
   onDanger: '#450A0A',
   offlineBadgeBg: '#451A03',
   offlineBadgeText: '#FDE68A',
+  scrim: 'rgba(2, 6, 23, 0.72)',
 };
 
 export const SPACING = {
@@ -121,4 +124,22 @@ export const ICON_SIZE = {
 
 export function getThemeColors(mode: 'light' | 'dark'): ThemeColors {
   return mode === 'dark' ? DARK_THEME : LIGHT_THEME;
+}
+
+function relativeLuminance(hex: string): number {
+  const clean = hex.replace('#', '');
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  const toLinear = (c: number) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+/** Computes WCAG 2.1 contrast ratio (1..21) between two `#RRGGBB` colors. */
+export function wcagContrastRatio(foregroundHex: string, backgroundHex: string): number {
+  const l1 = relativeLuminance(foregroundHex);
+  const l2 = relativeLuminance(backgroundHex);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
 }

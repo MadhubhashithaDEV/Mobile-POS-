@@ -530,6 +530,34 @@ export interface Supplier {
   createdAt: string;
 }
 
+export interface SettlementLine {
+  id: string;
+  settlementId: string;
+  saleId: string;
+  paymentTransactionId: string;
+  method: PaymentMethodType;
+  grossAmount: MinorUnits;
+  feeAmount: MinorUnits;
+  netAmount: MinorUnits;
+}
+
+export type SettlementStatus = 'settled';
+
+export interface Settlement {
+  id: string;
+  businessId: string;
+  providerId: string;
+  settlementReference: string;
+  currency: CurrencyCode;
+  grossAmount: MinorUnits;
+  feeAmount: MinorUnits;
+  netAmount: MinorUnits;
+  status: SettlementStatus;
+  lines: SettlementLine[];
+  settledAt: string;
+  recordedBy: string;
+}
+
 export interface AuditLogEntry {
   id: string;
   businessId: string;
