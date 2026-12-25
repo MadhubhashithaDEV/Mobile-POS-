@@ -83,13 +83,13 @@ flowchart LR
 
 - [x] **M3.1** Implement Categories, Units, and Unit Conversion model/service (`createCategory`, `createUnit`).
 - [x] **M3.2** Implement Product creation, SKU & barcode uniqueness validation, barcode lookup, and Tax bindings.
-- [ ] **M3.3** Implement Price Lists & effective-dated Product Prices (retail, wholesale, promo).
+- [x] **M3.3** Implement Price Lists & effective-dated Product Prices (retail, wholesale, promo, quantity tiers, Migration 003, deterministic `resolveUnitPrice` wired into `completeSale` with snapshot immutability).
 - [x] **M3.4** Implement Warehouse management, `stock_balances`, and immutable `stock_movements` engine (opening stock, purchase receipt, sale issue, sale return, negative-stock policy guard).
 - [x] **M3.5** Implement inventory costing engine (weighted-average cost recalculation via BigInt intermediates).
-- [ ] **M3.6** Implement Stock Adjustments, Stock Counts (count → variance → post adjustment), and Stock Transfers between warehouses.
-- [ ] **M3.7** Implement Batch, Expiry Date, and Serial Number tracking workflows (pharmacy & electronics).
+- [x] **M3.6** Implement Stock Adjustments, Stock Counts (count → variance → post adjustment), and Stock Transfers between warehouses (`createWarehouse`, `adjustStock`, `createStockCount`, `recordStockCountLines`, `postStockCount`, `cancelStockCount`, `transferStock`).
+- [x] **M3.7** Implement Batch, Expiry Date, and Serial Number tracking workflows (mandatory batch/serial on receive & GRN, FEFO auto-allocation skipping expired stock, expiry alerts, recall traceability, multi-batch/partial-serial restock refunds).
 - [~] **M3.8** Build mobile UI screen for stock overview (`inventory.tsx`); editors, category UI, and movement history screens pending.
-- [~] **M3.9** Core stock balance, barcode lookup, and weighted-average cost tests passing; count/transfer tests pending.
+- [x] **M3.9** Automated tests covering price lists, stock balance vs. movement sums, adjustments, count→variance→post, transfers, barcode lookup, weighted-average costing, and negative-stock policy enforcement.
 
 **Milestone 3 Exit Criteria:** Products, barcodes, variants, units, and multi-warehouse inventory operate accurately offline and pass all invariant tests.
 
@@ -123,7 +123,7 @@ flowchart LR
 - [x] **M5.6** Implement `PrintJobQueue` with status tracking, failure capture, retry, and reprint flag.
 - [ ] **M5.7** Implement native Android/iOS Bluetooth adapters (Classic BT / BLE, CoreBluetooth) and HID scanner input handler.
 - [~] **M5.8** Basic Hardware Setup/Mock Test Print screen authored (`hardware.tsx`).
-- - [ ] `[!]` **M5.9** Certify physical 80mm Bluetooth thermal printer hardware matrix across target Android & iOS devices (including Sinhala/Tamil rasterized receipt legibility & cash drawer kick).
+- [ ] `[!]` **M5.9** Certify physical 80mm Bluetooth thermal printer hardware matrix across target Android & iOS devices (including Sinhala/Tamil rasterized receipt legibility & cash drawer kick).
 
 ---
 
@@ -227,7 +227,7 @@ flowchart LR
 |---|---|---|
 | M1 | Project Foundation & Architecture Blueprint | Complete (native `npm install` pending online) |
 | M2 | Local DB, Auth & Core Accounting Primitives | Core Complete & Tested (16-domain SQL + Repo) |
-| M3 | Product Catalog & Inventory Engine | In Progress (Core catalog, stock & WAC done) |
+| M3 | Product Catalog & Inventory Engine | Engine Complete & Tested (UI editors in M3.8 pending) |
 | M4 | Offline POS Checkout Engine | Core Complete & Tested (Atomic sale/refund/receipt) |
 | M5 | Printing & Peripheral Hardware Abstraction | Core Complete & Tested (Physical BT matrix `[!]`) |
 | M6 | Payment Orchestration & Provider Adapters | Core/Mocks Complete (Real acquirers `[!]`) |

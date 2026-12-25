@@ -206,6 +206,34 @@ export interface Product {
   updatedAt: string;
 }
 
+export interface PriceList {
+  id: string;
+  businessId: string;
+  name: string;
+  currency: CurrencyCode;
+  isDefault: boolean;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface ProductPrice {
+  id: string;
+  productId: string;
+  priceListId: string;
+  amount: MinorUnits;
+  effectiveFrom: string;
+  effectiveTo?: string;
+  minQtyScaled: number;
+  createdAt: string;
+}
+
+export interface PriceResolutionResult {
+  unitPrice: MinorUnits;
+  source: 'override' | 'price_list' | 'base_price';
+  priceListId?: string;
+  productPriceId?: string;
+}
+
 export interface Warehouse {
   id: string;
   branchId: string;
@@ -236,6 +264,74 @@ export interface StockMovement {
   notes?: string;
   createdBy: string;
   createdAt: string;
+}
+
+export type StockCountStatus = 'draft' | 'counted' | 'posted' | 'cancelled';
+
+export interface StockCountLine {
+  id: string;
+  stockCountId: string;
+  productId: string;
+  expectedQtyScaled: number;
+  countedQtyScaled: number;
+  varianceQtyScaled: number;
+}
+
+export interface StockCount {
+  id: string;
+  warehouseId: string;
+  status: StockCountStatus;
+  lines: StockCountLine[];
+  notes?: string;
+  createdBy: string;
+  countedAt: string;
+  postedAt?: string;
+}
+
+export type StockTransferStatus = 'completed' | 'cancelled';
+
+export interface StockTransferLine {
+  id: string;
+  stockTransferId: string;
+  productId: string;
+  quantityScaled: number;
+  unitCost: MinorUnits;
+}
+
+export interface StockTransfer {
+  id: string;
+  transferNo: string;
+  fromWarehouseId: string;
+  toWarehouseId: string;
+  status: StockTransferStatus;
+  lines: StockTransferLine[];
+  notes?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface BatchRecord {
+  id: string;
+  productId: string;
+  warehouseId: string;
+  batchNo: string;
+  expiryDate?: string; // ISO date YYYY-MM-DD
+  quantityScaled: number;
+  unitCost: MinorUnits;
+  createdAt: string;
+}
+
+export type SerialStatus = 'in_stock' | 'sold' | 'returned' | 'damaged';
+
+export interface SerialNumberRecord {
+  id: string;
+  productId: string;
+  warehouseId: string;
+  serialNo: string;
+  status: SerialStatus;
+  saleId?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface Customer {
@@ -298,6 +394,8 @@ export interface CartLineInput {
   unitPriceOverride?: MinorUnits;
   discountType?: 'fixed' | 'bps';
   discountValue?: number;
+  batchNo?: string;
+  serialNumbers?: string[];
   notes?: string;
 }
 
@@ -325,6 +423,8 @@ export interface SaleItem {
   taxAmount: MinorUnits;
   lineTotal: MinorUnits;
   taxRateBps: BasisPoints;
+  batchAllocations?: { batchNo: string; quantityScaled: number }[];
+  serialNumbers?: string[];
 }
 
 export interface SalePayment {

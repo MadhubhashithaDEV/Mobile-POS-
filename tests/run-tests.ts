@@ -214,7 +214,7 @@ describe('M2.1/M2.2 — SQL schema & migration runner', () => {
     };
 
     const first = await runMigrations(mockDb);
-    assert.deepEqual(first.appliedVersions, [1, 2]);
+    assert.deepEqual(first.appliedVersions, [1, 2, 3]);
     const second = await runMigrations(mockDb);
     assert.deepEqual(second.appliedVersions, []);
 
@@ -418,6 +418,548 @@ describe('M2–M4, M7–M9 — End-to-end offline POS repository', () => {
 
     const tampered = { ...envelope, payloadJson: envelope.payloadJson + ' ' };
     await assert.rejects(() => restored.restoreBackup(tampered), /integrity check failed/);
+  });
+});
+
+describe('M3.3 — Price Lists & effective-dated Product Prices', () => {
+  it('resolves default, wholesale, scheduled, expired, tiered, override, and base prices cleanly', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Lanka Wholesale Mart',
+      mode: 'wholesale',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'M',
+      registerName: 'R1',
+      deviceName: 'Phone',
+      platform: 'android',
+    });
+    const cashier = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Kasun',
+      username: 'kasun',
+      pin: '4321',
+      role: 'cashier',
+    });
+
+    const product = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'SUGAR-1KG',
+      name: 'White Sugar 1kg',
+      costPrice: parseMoney('200.00'),
+      basePrice: parseMoney('300.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: product.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 50000,
+      unitCost: parseMoney('200.00'),
+    });
+
+    // Cashier lacks inventory.manage
+    assert.throws(() =>
+      repo.createPriceList({ actorId: cashier.id, name: 'Unauthorized List' })
+    );
+
+    const retail = repo.createPriceList({
+      actorId: setup.owner.id,
+      name: 'Retail',
+      isDefault: true,
+    });
+    const wholesale = repo.createPriceList({
+      actorId: setup.owner.id,
+      name: 'Wholesale',
+      isDefault: false,
+    });
+
+    // Invalid date window rejected
+    assert.throws(() =>
+      repo.setProductPrice({
+        actorId: setup.owner.id,
+        productId: product.id,
+        priceListId: retail.id,
+        amount: parseMoney('250.00'),
+        effectiveFrom: '2026-12-31T00:00:00Z',
+        effectiveTo: '2026-01-01T00:00:00Z',
+      })
+    );
+
+    // Base retail effective from Jan 2026
+    repo.setProductPrice({
+      actorId: setup.owner.id,
+      productId: product.id,
+      priceListId: retail.id,
+      amount: parseMoney('290.00'),
+      effectiveFrom: '2026-01-01T00:00:00Z',
+    });
+    // Seasonal promo window (Apr 2026)
+    repo.setProductPrice({
+      actorId: setup.owner.id,
+      productId: product.id,
+      priceListId: retail.id,
+      amount: parseMoney('260.00'),
+      effectiveFrom: '2026-04-01T00:00:00Z',
+      effectiveTo: '2026-04-30T23:59:59Z',
+    });
+    // Future scheduled price (2027)
+    repo.setProductPrice({
+      actorId: setup.owner.id,
+      productId: product.id,
+      priceListId: retail.id,
+      amount: parseMoney('350.00'),
+      effectiveFrom: '2027-01-01T00:00:00Z',
+    });
+    // Wholesale tiered prices
+    repo.setProductPrice({
+      actorId: setup.owner.id,
+      productId: product.id,
+      priceListId: wholesale.id,
+      amount: parseMoney('250.00'),
+      effectiveFrom: '2026-01-01T00:00:00Z',
+      minQtyScaled: 1000,
+    });
+    repo.setProductPrice({
+      actorId: setup.owner.id,
+      productId: product.id,
+      priceListId: wholesale.id,
+      amount: parseMoney('230.00'),
+      effectiveFrom: '2026-01-01T00:00:00Z',
+      minQtyScaled: 10000, // 10+ kg
+    });
+
+    // Before Jan 2026 -> falls back to basePrice
+    assert.equal(
+      repo.resolveProductPrice({ productId: product.id, asOfIso: '2025-12-01T00:00:00Z' }).unitPrice,
+      parseMoney('300.00')
+    );
+    // During Avurudu promo -> 260.00
+    assert.equal(
+      repo.resolveProductPrice({ productId: product.id, asOfIso: '2026-04-15T00:00:00Z' }).unitPrice,
+      parseMoney('260.00')
+    );
+    // After promo expired (May 2026) -> falls back to active Jan price (290.00), NOT 2027 (350.00)
+    assert.equal(
+      repo.resolveProductPrice({ productId: product.id, asOfIso: '2026-05-01T00:00:00Z' }).unitPrice,
+      parseMoney('290.00')
+    );
+    // Wholesale 5 kg -> 250.00; 12 kg -> 230.00
+    assert.equal(
+      repo.resolveProductPrice({
+        productId: product.id,
+        priceListId: wholesale.id,
+        quantityScaled: 5000,
+        asOfIso: '2026-06-01T00:00:00Z',
+      }).unitPrice,
+      parseMoney('250.00')
+    );
+    assert.equal(
+      repo.resolveProductPrice({
+        productId: product.id,
+        priceListId: wholesale.id,
+        quantityScaled: 12000,
+        asOfIso: '2026-06-01T00:00:00Z',
+      }).unitPrice,
+      parseMoney('230.00')
+    );
+    // Manual override beats everything
+    assert.equal(
+      repo.resolveProductPrice({
+        productId: product.id,
+        priceListId: wholesale.id,
+        quantityScaled: 12000,
+        unitPriceOverride: parseMoney('210.00'),
+        asOfIso: '2026-06-01T00:00:00Z',
+      }).unitPrice,
+      parseMoney('210.00')
+    );
+
+    // Sale captures wholesale tier snapshot & stays immutable after price change
+    const sale = repo.completeSale({
+      cashierId: cashier.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      priceListId: wholesale.id,
+      asOfIso: '2026-06-01T00:00:00Z',
+      lines: [{ productId: product.id, quantityScaled: 10000 }],
+      payments: [{ method: 'cash', amount: parseMoney('2300.00'), isVerified: true }],
+    });
+    assert.equal(sale.grandTotal, parseMoney('2300.00'));
+    assert.equal(sale.items[0]!.unitPrice, parseMoney('230.00'));
+
+    repo.setProductPrice({
+      actorId: setup.owner.id,
+      productId: product.id,
+      priceListId: wholesale.id,
+      amount: parseMoney('280.00'),
+      effectiveFrom: '2026-06-01T00:00:00Z',
+      minQtyScaled: 10000,
+    });
+    // Historical sale snapshot unchanged
+    const historic = repo.getSnapshot().sales.find((s) => s.id === sale.id)!;
+    assert.equal(historic.items[0]!.unitPrice, parseMoney('230.00'));
+  });
+});
+
+describe('M3.6 — Stock Adjustments, Stock Counts & Warehouse Transfers', () => {
+  it('handles adjustments, count->variance->post lifecycle, transfers, and keeps ledger & movement sums consistent', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Colombo Super',
+      mode: 'supermarket',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'MN',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const shopFloor = repo.createWarehouse({
+      actorId: setup.owner.id,
+      branchId: setup.branch.id,
+      name: 'Shop Floor',
+    });
+
+    const prod = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'MILK-1L',
+      name: 'Fresh Milk 1L',
+      costPrice: parseMoney('400.00'),
+      basePrice: parseMoney('550.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: prod.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 20000, // 20 L
+      unitCost: parseMoney('400.00'),
+    });
+
+    // Reject negative-stock adjustment beyond available
+    assert.throws(() =>
+      repo.adjustStock({
+        actorId: setup.owner.id,
+        productId: prod.id,
+        warehouseId: setup.warehouse.id,
+        quantityDeltaScaled: -25000,
+        reason: 'Over-adjustment',
+      })
+    );
+
+    // Spoilage adjustment (-2 L)
+    repo.adjustStock({
+      actorId: setup.owner.id,
+      productId: prod.id,
+      warehouseId: setup.warehouse.id,
+      quantityDeltaScaled: -2000,
+      reason: 'Spoiled carton',
+    });
+    assert.equal(repo.getStockBalance(prod.id, setup.warehouse.id), 18000);
+
+    // Transfer 10 L from Main Store -> Shop Floor
+    assert.throws(() =>
+      repo.transferStock({
+        actorId: setup.owner.id,
+        fromWarehouseId: setup.warehouse.id,
+        toWarehouseId: setup.warehouse.id,
+        lines: [{ productId: prod.id, quantityScaled: 1000 }],
+      })
+    );
+    repo.transferStock({
+      actorId: setup.owner.id,
+      fromWarehouseId: setup.warehouse.id,
+      toWarehouseId: shopFloor.id,
+      lines: [{ productId: prod.id, quantityScaled: 10000 }],
+    });
+    assert.equal(repo.getStockBalance(prod.id, setup.warehouse.id), 8000);
+    assert.equal(repo.getStockBalance(prod.id, shopFloor.id), 10000);
+
+    // Atomic rollback if transfer asks for more than source has
+    assert.throws(() =>
+      repo.transferStock({
+        actorId: setup.owner.id,
+        fromWarehouseId: setup.warehouse.id,
+        toWarehouseId: shopFloor.id,
+        lines: [{ productId: prod.id, quantityScaled: 9000 }],
+      })
+    );
+    assert.equal(repo.getStockBalance(prod.id, setup.warehouse.id), 8000);
+    assert.equal(repo.getStockBalance(prod.id, shopFloor.id), 10000);
+
+    // Stock count lifecycle: draft -> counted -> posted (found 9 L instead of 10 L on Shop Floor)
+    const count = repo.createStockCount({
+      actorId: setup.owner.id,
+      warehouseId: shopFloor.id,
+      productIds: [prod.id],
+    });
+    assert.equal(count.status, 'draft');
+    assert.throws(() => repo.postStockCount(setup.owner.id, count.id)); // cannot post before counting
+
+    const counted = repo.recordStockCountLines({
+      actorId: setup.owner.id,
+      stockCountId: count.id,
+      counts: [{ productId: prod.id, countedQtyScaled: 9000 }],
+    });
+    assert.equal(counted.status, 'counted');
+    assert.equal(counted.lines[0]!.varianceQtyScaled, -1000);
+
+    const posted = repo.postStockCount(setup.owner.id, count.id);
+    assert.equal(posted.status, 'posted');
+    assert.equal(repo.getStockBalance(prod.id, shopFloor.id), 9000);
+
+    // Cannot post twice or cancel posted count
+    assert.throws(() => repo.postStockCount(setup.owner.id, count.id));
+    assert.throws(() => repo.cancelStockCount(setup.owner.id, count.id));
+
+    // Invariant: sum(stock_movements) === stock_balance for BOTH warehouses
+    for (const whId of [setup.warehouse.id, shopFloor.id]) {
+      const sum = repo
+        .getStockMovements(prod.id, whId)
+        .reduce((acc, m) => acc + m.quantityScaled, 0);
+      assert.equal(sum, repo.getStockBalance(prod.id, whId));
+    }
+
+    // Accounting invariants
+    assert.equal(repo.getTrialBalance().isBalanced, true);
+    assert.equal(repo.getBalanceSheet().isBalanced, true);
+  });
+});
+
+describe('M3.7 — Batch, Expiry Date & Serial Number Tracking', () => {
+  it('enforces FEFO batch allocation, expiry blocks, recall traceability, and multi-batch restock refunds', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'City Care Pharmacy',
+      mode: 'pharmacy',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'PHM',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const med = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'PARA-500',
+      name: 'Paracetamol 500mg Box',
+      costPrice: parseMoney('100.00'),
+      basePrice: parseMoney('180.00'),
+      trackingType: 'batch_expiry',
+    });
+
+    // Missing batchNo must fail
+    assert.throws(() =>
+      repo.receiveOpeningStock({
+        actorId: setup.owner.id,
+        productId: med.id,
+        warehouseId: setup.warehouse.id,
+        quantityScaled: 5000,
+        unitCost: parseMoney('100.00'),
+      })
+    );
+
+    // Receive expired batch, soon-expiring batch, and later batch
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: med.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 2000,
+      unitCost: parseMoney('90.00'),
+      batchNo: 'B-EXPIRED',
+      expiryDate: '2025-12-01',
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: med.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 3000,
+      unitCost: parseMoney('100.00'),
+      batchNo: 'B-SOON',
+      expiryDate: '2027-01-10',
+    });
+
+    const supplier = repo.createSupplier({ name: 'SPC Distributors', paymentTermsDays: 30 });
+    // GRN also enforces batchNo
+    assert.throws(() =>
+      repo.receiveGoods({
+        actorId: setup.owner.id,
+        supplierId: supplier.id,
+        warehouseId: setup.warehouse.id,
+        lines: [{ productId: med.id, quantityScaled: 4000, unitCost: parseMoney('110.00') }],
+      })
+    );
+    repo.receiveGoods({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      warehouseId: setup.warehouse.id,
+      lines: [
+        {
+          productId: med.id,
+          quantityScaled: 4000,
+          unitCost: parseMoney('110.00'),
+          batchNo: 'B-LATER',
+          expiryDate: '2028-06-30',
+        },
+      ],
+    });
+
+    // Expiring query flags expired & near-expiry within 30 days of 2026-12-26
+    const alerts = repo.getExpiringBatches('2026-12-26', 30);
+    assert.equal(alerts.length, 2);
+    assert.equal(alerts[0]!.batchNo, 'B-EXPIRED');
+    assert.equal(alerts[0]!.isExpired, true);
+    assert.equal(alerts[1]!.batchNo, 'B-SOON');
+    assert.equal(alerts[1]!.isExpired, false);
+
+    // Explicit expired batch sale blocked
+    assert.throws(() =>
+      repo.completeSale({
+        cashierId: setup.owner.id,
+        registerId: setup.register.id,
+        warehouseId: setup.warehouse.id,
+        asOfIso: '2026-12-26T00:00:00Z',
+        lines: [{ productId: med.id, quantityScaled: 1000, batchNo: 'B-EXPIRED' }],
+        payments: [{ method: 'cash', amount: parseMoney('180.00'), isVerified: true }],
+      })
+    );
+
+    // FEFO auto-allocates 5 boxes: skips B-EXPIRED, takes 3 from B-SOON + 2 from B-LATER
+    const sale = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      asOfIso: '2026-12-26T00:00:00Z',
+      lines: [{ productId: med.id, quantityScaled: 5000 }],
+      payments: [{ method: 'cash', amount: parseMoney('900.00'), isVerified: true }],
+    });
+    assert.deepEqual(sale.items[0]!.batchAllocations, [
+      { batchNo: 'B-SOON', quantityScaled: 3000 },
+      { batchNo: 'B-LATER', quantityScaled: 2000 },
+    ]);
+
+    // Recall traceability finds sale by batchNo
+    assert.equal(repo.traceBatchSales('B-SOON').length, 1);
+    assert.equal(repo.traceBatchSales('B-LATER')[0]!.id, sale.id);
+    assert.equal(repo.traceBatchSales('B-EXPIRED').length, 0);
+
+    // Partial refund of 4 boxes restores 3 to B-SOON and 1 to B-LATER
+    repo.processRefund({
+      actorId: setup.owner.id,
+      saleId: sale.id,
+      warehouseId: setup.warehouse.id,
+      reason: 'Customer returned unopened',
+      refundMethod: 'cash',
+      items: [{ saleItemId: sale.items[0]!.id, quantityScaled: 4000, restock: true }],
+    });
+    const batches = repo.getBatches(med.id, setup.warehouse.id);
+    assert.equal(batches.find((b) => b.batchNo === 'B-SOON')!.quantityScaled, 3000);
+    assert.equal(batches.find((b) => b.batchNo === 'B-LATER')!.quantityScaled, 3000);
+  });
+
+  it('tracks unique serial numbers across receive, sale, and partial restock return', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Lanka Electronics',
+      mode: 'retail',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'EL',
+      registerName: 'R1',
+      deviceName: 'Phone',
+      platform: 'ios',
+    });
+
+    const phone = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'PHN-X1',
+      name: 'Smartphone X1',
+      costPrice: parseMoney('50000.00'),
+      basePrice: parseMoney('75000.00'),
+      trackingType: 'serial',
+    });
+
+    // Reject wrong serial count & duplicate serial
+    assert.throws(() =>
+      repo.receiveOpeningStock({
+        actorId: setup.owner.id,
+        productId: phone.id,
+        warehouseId: setup.warehouse.id,
+        quantityScaled: 2000,
+        unitCost: parseMoney('50000.00'),
+        serialNumbers: ['SN-001'],
+      })
+    );
+    assert.throws(() =>
+      repo.receiveOpeningStock({
+        actorId: setup.owner.id,
+        productId: phone.id,
+        warehouseId: setup.warehouse.id,
+        quantityScaled: 2000,
+        unitCost: parseMoney('50000.00'),
+        serialNumbers: ['SN-001', 'SN-001'],
+      })
+    );
+
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: phone.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 2000,
+      unitCost: parseMoney('50000.00'),
+      serialNumbers: ['SN-001', 'SN-002'],
+    });
+    assert.equal(repo.listSerials(phone.id, 'in_stock').length, 2);
+
+    // Checkout requires matching serials
+    assert.throws(() =>
+      repo.completeSale({
+        cashierId: setup.owner.id,
+        registerId: setup.register.id,
+        warehouseId: setup.warehouse.id,
+        lines: [{ productId: phone.id, quantityScaled: 1000 }],
+        payments: [{ method: 'cash', amount: parseMoney('75000.00'), isVerified: true }],
+      })
+    );
+
+    const sale = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      lines: [{ productId: phone.id, quantityScaled: 2000, serialNumbers: ['SN-001', 'SN-002'] }],
+      payments: [{ method: 'cash', amount: parseMoney('150000.00'), isVerified: true }],
+    });
+    assert.equal(repo.findSerial('SN-001')!.status, 'sold');
+    assert.equal(repo.findSerial('SN-001')!.saleId, sale.id);
+
+    // Partial return of 1 unit restores 1 serial to in_stock
+    repo.processRefund({
+      actorId: setup.owner.id,
+      saleId: sale.id,
+      warehouseId: setup.warehouse.id,
+      reason: 'Defective box swap',
+      refundMethod: 'cash',
+      items: [{ saleItemId: sale.items[0]!.id, quantityScaled: 1000, restock: true }],
+    });
+    assert.equal(repo.listSerials(phone.id, 'in_stock').length, 1);
+    assert.equal(repo.listSerials(phone.id, 'sold').length, 1);
   });
 });
 

@@ -19,6 +19,7 @@ import {
   type MinorUnits,
 } from '../../core/src/money';
 import { transitionPaymentState } from '../../core/src/payment-state-machine';
+import { resolveUnitPrice } from '../../core/src/price-resolution';
 import { calculateCartPricing } from '../../core/src/pricing';
 import {
   DEFAULT_ROLE_PERMISSIONS,
@@ -32,6 +33,7 @@ import {
 import type {
   Account,
   AuditLogEntry,
+  BatchRecord,
   Branch,
   Business,
   BusinessMode,
@@ -49,7 +51,10 @@ import type {
   LocaleCode,
   PaymentAllocationInput,
   PaymentMethodType,
+  PriceList,
+  PriceResolutionResult,
   Product,
+  ProductPrice,
   ProductTrackingType,
   Register,
   Sale,
@@ -57,9 +62,14 @@ import type {
   SalePayment,
   SaleReturn,
   SaleReturnItem,
+  SerialNumberRecord,
   StockBalance,
+  StockCount,
+  StockCountLine,
   StockMovement,
   StockMovementType,
+  StockTransfer,
+  StockTransferLine,
   Supplier,
   SyncEvent,
   TaxMode,
@@ -96,9 +106,15 @@ export interface PosStateSnapshot {
   units: Unit[];
   taxRules: TaxRule[];
   products: Product[];
+  priceLists: PriceList[];
+  productPrices: ProductPrice[];
   warehouses: Warehouse[];
   stockBalances: StockBalance[];
   stockMovements: StockMovement[];
+  stockCounts: StockCount[];
+  stockTransfers: StockTransfer[];
+  batches: BatchRecord[];
+  serialNumbers: SerialNumberRecord[];
   customers: Customer[];
   suppliers: Supplier[];
   accounts: Account[];
@@ -129,9 +145,15 @@ function emptyState(): PosStateSnapshot {
     units: [],
     taxRules: [],
     products: [],
+    priceLists: [],
+    productPrices: [],
     warehouses: [],
     stockBalances: [],
     stockMovements: [],
+    stockCounts: [],
+    stockTransfers: [],
+    batches: [],
+    serialNumbers: [],
     customers: [],
     suppliers: [],
     accounts: [],
@@ -180,6 +202,8 @@ export interface CompleteSaleInput {
   registerId: string;
   warehouseId: string;
   customerId?: string;
+  priceListId?: string;
+  asOfIso?: string;
   lines: readonly CartLineInput[];
   payments: readonly PaymentAllocationInput[];
   cartDiscountType?: 'fixed' | 'bps';
@@ -583,6 +607,126 @@ export class PosRepository {
     return this.state.products.find((p) => p.barcodes.includes(trimmed)) ?? null;
   }
 
+  // ---------------------------------------------------------------------------
+  // M3.3: Price Lists & Effective-Dated Product Prices
+  // ---------------------------------------------------------------------------
+
+  createPriceList(params: {
+    actorId: string;
+    name: string;
+    currency?: CurrencyCode;
+    isDefault?: boolean;
+  }): PriceList {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'inventory.manage');
+      const business = this.requireBusiness();
+      const name = assertNonEmpty(params.name, 'priceList.name');
+      if (this.state.priceLists.some((l) => l.name.toLowerCase() === name.toLowerCase())) {
+        throw new Error(`Price list "${name}" already exists.`);
+      }
+      if (params.isDefault) {
+        for (const existing of this.state.priceLists) existing.isDefault = false;
+      }
+      const list: PriceList = {
+        id: generateUuid(),
+        businessId: business.id,
+        name,
+        currency: params.currency ?? business.currency,
+        isDefault: Boolean(params.isDefault),
+        isActive: true,
+        createdAt: nowIso(),
+      };
+      this.state.priceLists.push(list);
+      this.recordAuditAndSync(actor.id, 'price_list.created', 'price_list', list.id, {
+        name: list.name,
+        isDefault: list.isDefault,
+      });
+      return list;
+    });
+  }
+
+  setProductPrice(params: {
+    actorId: string;
+    productId: string;
+    priceListId: string;
+    amount: MinorUnits;
+    effectiveFrom?: string;
+    effectiveTo?: string;
+    minQtyScaled?: number;
+  }): ProductPrice {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'inventory.manage');
+      const product = this.state.products.find((p) => p.id === params.productId);
+      if (!product) throw new Error(`Product not found: ${params.productId}`);
+      const list = this.state.priceLists.find((l) => l.id === params.priceListId);
+      if (!list) throw new Error(`Price list not found: ${params.priceListId}`);
+      assertSafeNonNegativeInt(params.amount, 'productPrice.amount');
+      const minQtyScaled = params.minQtyScaled ?? 0;
+      assertSafeNonNegativeInt(minQtyScaled, 'productPrice.minQtyScaled');
+
+      const ts = nowIso();
+      const effectiveFrom = params.effectiveFrom ?? ts;
+      if (params.effectiveTo && params.effectiveTo < effectiveFrom) {
+        throw new Error('effectiveTo cannot be earlier than effectiveFrom.');
+      }
+
+      const entry: ProductPrice = {
+        id: generateUuid(),
+        productId: product.id,
+        priceListId: list.id,
+        amount: params.amount,
+        effectiveFrom,
+        effectiveTo: params.effectiveTo,
+        minQtyScaled,
+        createdAt: ts,
+      };
+      this.state.productPrices.push(entry);
+      this.recordAuditAndSync(actor.id, 'product_price.set', 'product_price', entry.id, {
+        productId: product.id,
+        priceListId: list.id,
+        amount: entry.amount,
+        effectiveFrom,
+        effectiveTo: params.effectiveTo,
+        minQtyScaled,
+      });
+      return entry;
+    });
+  }
+
+  listPriceLists(): PriceList[] {
+    return clone(this.state.priceLists);
+  }
+
+  getProductPrices(productId: string, priceListId?: string): ProductPrice[] {
+    return clone(
+      this.state.productPrices.filter(
+        (p) => p.productId === productId && (!priceListId || p.priceListId === priceListId)
+      )
+    );
+  }
+
+  resolveProductPrice(params: {
+    productId: string;
+    quantityScaled?: number;
+    priceListId?: string;
+    unitPriceOverride?: MinorUnits;
+    asOfIso?: string;
+  }): PriceResolutionResult {
+    const product = this.state.products.find((p) => p.id === params.productId);
+    if (!product) throw new Error(`Product not found: ${params.productId}`);
+    return resolveUnitPrice({
+      product,
+      quantityScaled: params.quantityScaled ?? 1000,
+      priceLists: this.state.priceLists,
+      productPrices: this.state.productPrices,
+      priceListId: params.priceListId,
+      unitPriceOverride: params.unitPriceOverride,
+      asOfIso: params.asOfIso,
+    });
+  }
+
   private getOrCreateBalance(productId: string, warehouseId: string): StockBalance {
     let bal = this.state.stockBalances.find(
       (b) => b.productId === productId && b.warehouseId === warehouseId
@@ -674,6 +818,187 @@ export class PosRepository {
     return movement;
   }
 
+  private upsertBatchStock(params: {
+    productId: string;
+    warehouseId: string;
+    batchNo: string;
+    expiryDate?: string;
+    quantityDeltaScaled: number;
+    unitCost: MinorUnits;
+  }): BatchRecord {
+    const cleanBatch = assertNonEmpty(params.batchNo, 'batchNo').toUpperCase();
+    let batch = this.state.batches.find(
+      (b) =>
+        b.productId === params.productId &&
+        b.warehouseId === params.warehouseId &&
+        b.batchNo === cleanBatch
+    );
+    if (!batch) {
+      batch = {
+        id: generateUuid(),
+        productId: params.productId,
+        warehouseId: params.warehouseId,
+        batchNo: cleanBatch,
+        expiryDate: params.expiryDate,
+        quantityScaled: 0,
+        unitCost: params.unitCost,
+        createdAt: nowIso(),
+      };
+      this.state.batches.push(batch);
+    }
+    const nextQty = batch.quantityScaled + params.quantityDeltaScaled;
+    if (nextQty < 0) {
+      throw new Error(`Insufficient stock in batch "${cleanBatch}".`);
+    }
+    batch.quantityScaled = nextQty;
+    if (params.expiryDate && !batch.expiryDate) batch.expiryDate = params.expiryDate;
+    return batch;
+  }
+
+  private registerSerialNumbers(params: {
+    productId: string;
+    warehouseId: string;
+    quantityScaled: number;
+    serialNumbers?: readonly string[];
+  }): void {
+    const product = this.state.products.find((p) => p.id === params.productId);
+    if (!product || product.trackingType !== 'serial') return;
+    if (params.quantityScaled % 1000 !== 0) {
+      throw new Error(`Serial-tracked product "${product.name}" requires whole-unit quantities.`);
+    }
+    const expectedCount = params.quantityScaled / 1000;
+    const provided = (params.serialNumbers ?? []).map((s) => s.trim()).filter(Boolean);
+    if (provided.length !== expectedCount) {
+      throw new Error(
+        `Serial-tracked product "${product.name}" requires exactly ${expectedCount} serial number(s), got ${provided.length}.`
+      );
+    }
+    const unique = new Set(provided);
+    if (unique.size !== provided.length) {
+      throw new Error(`Duplicate serial number in input for "${product.name}".`);
+    }
+    const ts = nowIso();
+    for (const serialNo of provided) {
+      if (this.state.serialNumbers.some((s) => s.serialNo === serialNo)) {
+        throw new Error(`Serial number "${serialNo}" is already registered.`);
+      }
+      this.state.serialNumbers.push({
+        id: generateUuid(),
+        productId: product.id,
+        warehouseId: params.warehouseId,
+        serialNo,
+        status: 'in_stock',
+        createdAt: ts,
+        updatedAt: ts,
+      });
+    }
+  }
+
+  private allocateBatchesForSale(params: {
+    product: Product;
+    warehouseId: string;
+    quantityScaled: number;
+    preferredBatchNo?: string;
+    asOfDate: string;
+  }): { batchNo: string; quantityScaled: number }[] {
+    if (params.product.trackingType !== 'batch_expiry') return [];
+
+    const available = this.state.batches.filter(
+      (b) =>
+        b.productId === params.product.id &&
+        b.warehouseId === params.warehouseId &&
+        b.quantityScaled > 0
+    );
+
+    if (params.preferredBatchNo) {
+      const targetNo = params.preferredBatchNo.trim().toUpperCase();
+      const target = available.find((b) => b.batchNo === targetNo);
+      if (!target) {
+        throw new Error(`Batch "${targetNo}" has no stock in warehouse for "${params.product.name}".`);
+      }
+      if (target.expiryDate && target.expiryDate < params.asOfDate) {
+        throw new Error(`Cannot sell expired batch "${targetNo}" (expired ${target.expiryDate}).`);
+      }
+      if (target.quantityScaled < params.quantityScaled) {
+        throw new Error(`Batch "${targetNo}" has insufficient quantity.`);
+      }
+      target.quantityScaled -= params.quantityScaled;
+      return [{ batchNo: target.batchNo, quantityScaled: params.quantityScaled }];
+    }
+
+    // FEFO (First-Expired, First-Out) skipping expired batches
+    const nonExpired = available
+      .filter((b) => !b.expiryDate || b.expiryDate >= params.asOfDate)
+      .sort((a, b) => (a.expiryDate ?? '9999-12-31').localeCompare(b.expiryDate ?? '9999-12-31'));
+
+    let remaining = params.quantityScaled;
+    const allocations: { batchNo: string; quantityScaled: number }[] = [];
+    for (const batch of nonExpired) {
+      if (remaining <= 0) break;
+      const take = Math.min(remaining, batch.quantityScaled);
+      batch.quantityScaled -= take;
+      allocations.push({ batchNo: batch.batchNo, quantityScaled: take });
+      remaining -= take;
+    }
+
+    if (remaining > 0) {
+      throw new Error(
+        `Insufficient non-expired batch stock for "${params.product.name}".`
+      );
+    }
+    return allocations;
+  }
+
+  getBatches(productId?: string, warehouseId?: string): BatchRecord[] {
+    return clone(
+      this.state.batches.filter(
+        (b) =>
+          (!productId || b.productId === productId) &&
+          (!warehouseId || b.warehouseId === warehouseId)
+      )
+    );
+  }
+
+  getExpiringBatches(asOfDate: string, withinDays: number = 30): (BatchRecord & { isExpired: boolean })[] {
+    const asOfMs = new Date(`${asOfDate}T00:00:00Z`).getTime();
+    const horizonMs = asOfMs + withinDays * 86400000;
+    return this.state.batches
+      .filter((b) => {
+        if (b.quantityScaled <= 0 || !b.expiryDate) return false;
+        const expMs = new Date(`${b.expiryDate}T00:00:00Z`).getTime();
+        return expMs <= horizonMs;
+      })
+      .map((b) => ({
+        ...clone(b),
+        isExpired: (b.expiryDate ?? '9999-12-31') < asOfDate,
+      }))
+      .sort((a, b) => (a.expiryDate ?? '').localeCompare(b.expiryDate ?? ''));
+  }
+
+  traceBatchSales(batchNo: string): Sale[] {
+    const target = batchNo.trim().toUpperCase();
+    return clone(
+      this.state.sales.filter((s) =>
+        s.items.some((i) => i.batchAllocations?.some((a) => a.batchNo === target))
+      )
+    );
+  }
+
+  findSerial(serialNo: string): SerialNumberRecord | null {
+    const found = this.state.serialNumbers.find((s) => s.serialNo === serialNo.trim());
+    return found ? clone(found) : null;
+  }
+
+  listSerials(productId?: string, status?: SerialNumberRecord['status']): SerialNumberRecord[] {
+    return clone(
+      this.state.serialNumbers.filter(
+        (s) =>
+          (!productId || s.productId === productId) &&
+          (!status || s.status === status)
+      )
+    );
+  }
+
   receiveOpeningStock(params: {
     actorId: string;
     productId: string;
@@ -682,12 +1007,36 @@ export class PosRepository {
     unitCost: MinorUnits;
     batchNo?: string;
     expiryDate?: string;
+    serialNumbers?: readonly string[];
   }): StockMovement {
     return this.runInTransaction(() => {
       const actor = this.requireUser(params.actorId);
       assertPermission(actor, 'inventory.adjust');
       assertSafePositiveInt(params.quantityScaled, 'quantityScaled');
       const business = this.requireBusiness();
+      const product = this.state.products.find((p) => p.id === params.productId);
+      if (!product) throw new Error(`Product not found: ${params.productId}`);
+
+      if (product.trackingType === 'batch_expiry') {
+        if (!params.batchNo) {
+          throw new Error(`Batch number is required for batch-tracked product "${product.name}".`);
+        }
+        this.upsertBatchStock({
+          productId: product.id,
+          warehouseId: params.warehouseId,
+          batchNo: params.batchNo,
+          expiryDate: params.expiryDate,
+          quantityDeltaScaled: params.quantityScaled,
+          unitCost: params.unitCost,
+        });
+      }
+      this.registerSerialNumbers({
+        productId: product.id,
+        warehouseId: params.warehouseId,
+        quantityScaled: params.quantityScaled,
+        serialNumbers: params.serialNumbers,
+      });
+
       const movement = this.applyStockMovement({
         productId: params.productId,
         warehouseId: params.warehouseId,
@@ -727,6 +1076,343 @@ export class PosRepository {
         (b) => b.productId === productId && b.warehouseId === warehouseId
       )?.quantityScaled ?? 0
     );
+  }
+
+  getStockMovements(productId?: string, warehouseId?: string): StockMovement[] {
+    return clone(
+      this.state.stockMovements.filter(
+        (m) =>
+          (!productId || m.productId === productId) &&
+          (!warehouseId || m.warehouseId === warehouseId)
+      )
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // M3.6: Warehouses, Stock Adjustments, Stock Counts & Stock Transfers
+  // ---------------------------------------------------------------------------
+
+  createWarehouse(params: { actorId: string; branchId: string; name: string }): Warehouse {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'inventory.manage');
+    const branch = this.state.branches.find((b) => b.id === params.branchId);
+    if (!branch) throw new Error(`Branch not found: ${params.branchId}`);
+    const name = assertNonEmpty(params.name, 'warehouse.name');
+    if (this.state.warehouses.some((w) => w.branchId === branch.id && w.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error(`Warehouse "${name}" already exists in this branch.`);
+    }
+    const warehouse: Warehouse = {
+      id: generateUuid(),
+      branchId: branch.id,
+      name,
+      isDefault: false,
+    };
+    this.state.warehouses.push(warehouse);
+    this.recordAuditAndSync(actor.id, 'warehouse.created', 'warehouse', warehouse.id, { name });
+    return warehouse;
+  }
+
+  adjustStock(params: {
+    actorId: string;
+    productId: string;
+    warehouseId: string;
+    quantityDeltaScaled: number;
+    reason: string;
+    unitCostOverride?: MinorUnits;
+  }): StockMovement {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'inventory.adjust');
+      const business = this.requireBusiness();
+      const warehouse = this.state.warehouses.find((w) => w.id === params.warehouseId);
+      if (!warehouse) throw new Error(`Warehouse not found: ${params.warehouseId}`);
+      if (!Number.isSafeInteger(params.quantityDeltaScaled) || params.quantityDeltaScaled === 0) {
+        throw new Error('quantityDeltaScaled must be a non-zero safe integer.');
+      }
+      const reason = assertNonEmpty(params.reason, 'adjustment.reason');
+      const bal = this.getOrCreateBalance(params.productId, params.warehouseId);
+      const unitCost = params.unitCostOverride ?? bal.avgUnitCost;
+      assertSafeNonNegativeInt(unitCost, 'unitCost');
+
+      const isIncrease = params.quantityDeltaScaled > 0;
+      const movement = this.applyStockMovement({
+        productId: params.productId,
+        warehouseId: params.warehouseId,
+        movementType: isIncrease ? 'adjustment_in' : 'adjustment_out',
+        quantityDeltaScaled: params.quantityDeltaScaled,
+        unitCost,
+        referenceType: 'stock_adjustment',
+        referenceId: generateUuid(),
+        notes: reason,
+        createdBy: actor.id,
+        recalculateWeightedAverage: isIncrease && params.unitCostOverride !== undefined,
+      });
+
+      const absQty = Math.abs(params.quantityDeltaScaled);
+      const value = minor(Number((BigInt(absQty) * BigInt(unitCost) + 500n) / 1000n));
+      if (value > 0 && movement.quantityScaled !== 0) {
+        this.postJournal({
+          sourceType: 'stock_adjustment',
+          sourceId: movement.id,
+          description: `Stock adjustment (${isIncrease ? 'in' : 'out'}): ${reason}`,
+          createdBy: actor.id,
+          lines: isIncrease
+            ? [
+                { accountCode: '1200', debit: value, credit: minor(0), currency: business.currency },
+                { accountCode: '6300', debit: minor(0), credit: value, currency: business.currency },
+              ]
+            : [
+                { accountCode: '6300', debit: value, credit: minor(0), currency: business.currency },
+                { accountCode: '1200', debit: minor(0), credit: value, currency: business.currency },
+              ],
+        });
+      }
+
+      this.recordAuditAndSync(actor.id, 'stock.adjusted', 'stock_movement', movement.id, {
+        productId: params.productId,
+        warehouseId: params.warehouseId,
+        quantityDeltaScaled: params.quantityDeltaScaled,
+        reason,
+      });
+      return movement;
+    });
+  }
+
+  createStockCount(params: {
+    actorId: string;
+    warehouseId: string;
+    productIds?: readonly string[];
+    notes?: string;
+  }): StockCount {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'inventory.adjust');
+    const warehouse = this.state.warehouses.find((w) => w.id === params.warehouseId);
+    if (!warehouse) throw new Error(`Warehouse not found: ${params.warehouseId}`);
+
+    const countId = generateUuid();
+    const targetProducts = params.productIds
+      ? params.productIds.map((pid) => {
+          const p = this.state.products.find((prod) => prod.id === pid);
+          if (!p) throw new Error(`Product not found: ${pid}`);
+          return p;
+        })
+      : this.state.products.filter((p) => p.trackingType !== 'service' && p.isActive);
+
+    const lines: StockCountLine[] = targetProducts.map((p) => {
+      const expected = this.getStockBalance(p.id, warehouse.id);
+      return {
+        id: generateUuid(),
+        stockCountId: countId,
+        productId: p.id,
+        expectedQtyScaled: expected,
+        countedQtyScaled: expected,
+        varianceQtyScaled: 0,
+      };
+    });
+
+    const count: StockCount = {
+      id: countId,
+      warehouseId: warehouse.id,
+      status: 'draft',
+      lines,
+      notes: params.notes,
+      createdBy: actor.id,
+      countedAt: nowIso(),
+    };
+    this.state.stockCounts.push(count);
+    return clone(count);
+  }
+
+  recordStockCountLines(params: {
+    actorId: string;
+    stockCountId: string;
+    counts: readonly { productId: string; countedQtyScaled: number }[];
+  }): StockCount {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'inventory.adjust');
+    const count = this.state.stockCounts.find((c) => c.id === params.stockCountId);
+    if (!count) throw new Error(`Stock count not found: ${params.stockCountId}`);
+    if (count.status === 'posted' || count.status === 'cancelled') {
+      throw new Error(`Cannot edit stock count in status "${count.status}".`);
+    }
+    for (const item of params.counts) {
+      assertSafeNonNegativeInt(item.countedQtyScaled, 'countedQtyScaled');
+      const existing = count.lines.find((l) => l.productId === item.productId);
+      if (!existing) {
+        const expected = this.getStockBalance(item.productId, count.warehouseId);
+        count.lines.push({
+          id: generateUuid(),
+          stockCountId: count.id,
+          productId: item.productId,
+          expectedQtyScaled: expected,
+          countedQtyScaled: item.countedQtyScaled,
+          varianceQtyScaled: item.countedQtyScaled - expected,
+        });
+      } else {
+        existing.countedQtyScaled = item.countedQtyScaled;
+        existing.varianceQtyScaled = item.countedQtyScaled - existing.expectedQtyScaled;
+      }
+    }
+    count.status = 'counted';
+    count.countedAt = nowIso();
+    return clone(count);
+  }
+
+  postStockCount(actorId: string, stockCountId: string): StockCount {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(actorId);
+      assertPermission(actor, 'inventory.adjust');
+      const business = this.requireBusiness();
+      const count = this.state.stockCounts.find((c) => c.id === stockCountId);
+      if (!count) throw new Error(`Stock count not found: ${stockCountId}`);
+      if (count.status !== 'counted') {
+        throw new Error(`Stock count must be in "counted" status before posting (current: ${count.status}).`);
+      }
+
+      let netVarianceValue = 0n;
+      for (const line of count.lines) {
+        if (line.varianceQtyScaled === 0) continue;
+        const bal = this.getOrCreateBalance(line.productId, count.warehouseId);
+        const unitCost = bal.avgUnitCost;
+        this.applyStockMovement({
+          productId: line.productId,
+          warehouseId: count.warehouseId,
+          movementType: 'count_variance',
+          quantityDeltaScaled: line.varianceQtyScaled,
+          unitCost,
+          referenceType: 'stock_count',
+          referenceId: count.id,
+          notes: `Stock count variance (${line.expectedQtyScaled / 1000} -> ${line.countedQtyScaled / 1000})`,
+          createdBy: actor.id,
+        });
+        netVarianceValue += (BigInt(line.varianceQtyScaled) * BigInt(unitCost)) / 1000n;
+      }
+
+      const absValue = minor(Number(netVarianceValue < 0n ? -netVarianceValue : netVarianceValue));
+      if (absValue > 0) {
+        const isGain = netVarianceValue > 0n;
+        this.postJournal({
+          sourceType: 'stock_count',
+          sourceId: count.id,
+          description: `Stock count variance adjustment (${isGain ? 'overage' : 'shortage'})`,
+          createdBy: actor.id,
+          lines: isGain
+            ? [
+                { accountCode: '1200', debit: absValue, credit: minor(0), currency: business.currency },
+                { accountCode: '6300', debit: minor(0), credit: absValue, currency: business.currency },
+              ]
+            : [
+                { accountCode: '6300', debit: absValue, credit: minor(0), currency: business.currency },
+                { accountCode: '1200', debit: minor(0), credit: absValue, currency: business.currency },
+              ],
+        });
+      }
+
+      count.status = 'posted';
+      count.postedAt = nowIso();
+      this.recordAuditAndSync(actor.id, 'stock_count.posted', 'stock_count', count.id, {
+        warehouseId: count.warehouseId,
+        varianceLines: count.lines.filter((l) => l.varianceQtyScaled !== 0).length,
+      });
+      return clone(count);
+    });
+  }
+
+  cancelStockCount(actorId: string, stockCountId: string): StockCount {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'inventory.adjust');
+    const count = this.state.stockCounts.find((c) => c.id === stockCountId);
+    if (!count) throw new Error(`Stock count not found: ${stockCountId}`);
+    if (count.status === 'posted') {
+      throw new Error('Cannot cancel an already posted stock count.');
+    }
+    count.status = 'cancelled';
+    return clone(count);
+  }
+
+  transferStock(params: {
+    actorId: string;
+    fromWarehouseId: string;
+    toWarehouseId: string;
+    lines: readonly { productId: string; quantityScaled: number }[];
+    notes?: string;
+  }): StockTransfer {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'inventory.transfer');
+      if (params.fromWarehouseId === params.toWarehouseId) {
+        throw new Error('Source and destination warehouses must be different.');
+      }
+      const fromWh = this.state.warehouses.find((w) => w.id === params.fromWarehouseId);
+      const toWh = this.state.warehouses.find((w) => w.id === params.toWarehouseId);
+      if (!fromWh) throw new Error(`Source warehouse not found: ${params.fromWarehouseId}`);
+      if (!toWh) throw new Error(`Destination warehouse not found: ${params.toWarehouseId}`);
+      if (params.lines.length === 0) {
+        throw new Error('Stock transfer must contain at least one line.');
+      }
+
+      const transferId = generateUuid();
+      const transferNo = formatDocumentNumber('TRF', this.state.stockTransfers.length + 1);
+      const transferLines: StockTransferLine[] = [];
+
+      for (const line of params.lines) {
+        assertSafePositiveInt(line.quantityScaled, 'quantityScaled');
+        const sourceBal = this.getOrCreateBalance(line.productId, fromWh.id);
+        const transferUnitCost = sourceBal.avgUnitCost;
+
+        this.applyStockMovement({
+          productId: line.productId,
+          warehouseId: fromWh.id,
+          movementType: 'transfer_out',
+          quantityDeltaScaled: -line.quantityScaled,
+          unitCost: transferUnitCost,
+          referenceType: 'stock_transfer',
+          referenceId: transferId,
+          notes: params.notes ?? `Transfer to ${toWh.name}`,
+          createdBy: actor.id,
+        });
+
+        this.applyStockMovement({
+          productId: line.productId,
+          warehouseId: toWh.id,
+          movementType: 'transfer_in',
+          quantityDeltaScaled: line.quantityScaled,
+          unitCost: transferUnitCost,
+          referenceType: 'stock_transfer',
+          referenceId: transferId,
+          notes: params.notes ?? `Transfer from ${fromWh.name}`,
+          createdBy: actor.id,
+          recalculateWeightedAverage: true,
+        });
+
+        transferLines.push({
+          id: generateUuid(),
+          stockTransferId: transferId,
+          productId: line.productId,
+          quantityScaled: line.quantityScaled,
+          unitCost: transferUnitCost,
+        });
+      }
+
+      const transfer: StockTransfer = {
+        id: transferId,
+        transferNo,
+        fromWarehouseId: fromWh.id,
+        toWarehouseId: toWh.id,
+        status: 'completed',
+        lines: transferLines,
+        notes: params.notes,
+        createdBy: actor.id,
+        createdAt: nowIso(),
+      };
+      this.state.stockTransfers.push(transfer);
+      this.recordAuditAndSync(actor.id, 'stock.transferred', 'stock_transfer', transfer.id, {
+        transferNo,
+        fromWarehouseId: fromWh.id,
+        toWarehouseId: toWh.id,
+      });
+      return clone(transfer);
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -779,7 +1465,14 @@ export class PosRepository {
     actorId: string;
     supplierId: string;
     warehouseId: string;
-    lines: readonly { productId: string; quantityScaled: number; unitCost: MinorUnits; batchNo?: string; expiryDate?: string }[];
+    lines: readonly {
+      productId: string;
+      quantityScaled: number;
+      unitCost: MinorUnits;
+      batchNo?: string;
+      expiryDate?: string;
+      serialNumbers?: readonly string[];
+    }[];
   }): { grnNo: string; totalCost: MinorUnits } {
     return this.runInTransaction(() => {
       const actor = this.requireUser(params.actorId);
@@ -796,6 +1489,29 @@ export class PosRepository {
       for (const line of params.lines) {
         assertSafePositiveInt(line.quantityScaled, 'quantityScaled');
         assertSafeNonNegativeInt(line.unitCost, 'unitCost');
+        const product = this.state.products.find((p) => p.id === line.productId);
+        if (!product) throw new Error(`Product not found: ${line.productId}`);
+
+        if (product.trackingType === 'batch_expiry') {
+          if (!line.batchNo) {
+            throw new Error(`Batch number is required for batch-tracked product "${product.name}".`);
+          }
+          this.upsertBatchStock({
+            productId: product.id,
+            warehouseId: params.warehouseId,
+            batchNo: line.batchNo,
+            expiryDate: line.expiryDate,
+            quantityDeltaScaled: line.quantityScaled,
+            unitCost: line.unitCost,
+          });
+        }
+        this.registerSerialNumbers({
+          productId: product.id,
+          warehouseId: params.warehouseId,
+          quantityScaled: line.quantityScaled,
+          serialNumbers: line.serialNumbers,
+        });
+
         this.applyStockMovement({
           productId: line.productId,
           warehouseId: params.warehouseId,
@@ -901,10 +1617,19 @@ export class PosRepository {
         const taxRule = product.taxId
           ? this.state.taxRules.find((t) => t.id === product.taxId && t.isActive)
           : undefined;
+        const resolvedPrice = resolveUnitPrice({
+          product,
+          quantityScaled: line.quantityScaled,
+          priceLists: this.state.priceLists,
+          productPrices: this.state.productPrices,
+          priceListId: input.priceListId,
+          unitPriceOverride: line.unitPriceOverride,
+          asOfIso: input.asOfIso,
+        });
         return {
           productId: product.id,
           quantityScaled: line.quantityScaled,
-          unitPrice: line.unitPriceOverride ?? product.basePrice,
+          unitPrice: resolvedPrice.unitPrice,
           discountType: line.discountType,
           discountValue: line.discountValue,
           taxRateBps: taxRule?.rateBps ?? 0,
@@ -1025,10 +1750,46 @@ export class PosRepository {
 
       // Build sale items & deduct inventory atomically
       let totalCogs = minor(0);
-      const saleItems: SaleItem[] = pricing.lines.map((computed) => {
+      const saleAsOfDate = (input.asOfIso ?? ts).slice(0, 10);
+      const saleItems: SaleItem[] = pricing.lines.map((computed, lineIdx) => {
+        const lineInput = input.lines[lineIdx]!;
         const product = this.state.products.find((p) => p.id === computed.productId)!;
         const bal = this.getOrCreateBalance(product.id, input.warehouseId);
         const unitCost = bal.avgUnitCost;
+
+        const batchAllocations = this.allocateBatchesForSale({
+          product,
+          warehouseId: input.warehouseId,
+          quantityScaled: computed.quantityScaled,
+          preferredBatchNo: lineInput.batchNo,
+          asOfDate: saleAsOfDate,
+        });
+
+        let soldSerials: string[] | undefined;
+        if (product.trackingType === 'serial') {
+          if (computed.quantityScaled % 1000 !== 0) {
+            throw new Error(`Serial-tracked product "${product.name}" requires whole-unit quantities.`);
+          }
+          const needed = computed.quantityScaled / 1000;
+          const provided = (lineInput.serialNumbers ?? []).map((s) => s.trim()).filter(Boolean);
+          if (provided.length !== needed) {
+            throw new Error(
+              `Serial-tracked product "${product.name}" requires ${needed} serial number(s) at checkout.`
+            );
+          }
+          for (const sn of provided) {
+            const rec = this.state.serialNumbers.find(
+              (r) => r.serialNo === sn && r.productId === product.id && r.warehouseId === input.warehouseId
+            );
+            if (!rec || rec.status !== 'in_stock') {
+              throw new Error(`Serial number "${sn}" is not available in stock.`);
+            }
+            rec.status = 'sold';
+            rec.saleId = saleId;
+            rec.updatedAt = ts;
+          }
+          soldSerials = provided;
+        }
 
         this.applyStockMovement({
           productId: product.id,
@@ -1038,6 +1799,7 @@ export class PosRepository {
           unitCost,
           referenceType: 'sale',
           referenceId: saleId,
+          batchNo: batchAllocations[0]?.batchNo,
           createdBy: cashier.id,
         });
 
@@ -1062,6 +1824,8 @@ export class PosRepository {
           taxAmount: computed.taxAmount,
           lineTotal: computed.lineTotal,
           taxRateBps: computed.taxRateBps,
+          batchAllocations: batchAllocations.length > 0 ? batchAllocations : undefined,
+          serialNumbers: soldSerials,
         };
       });
 
@@ -1245,8 +2009,37 @@ export class PosRepository {
             unitCost: saleItem.unitCost,
             referenceType: 'sale_return',
             referenceId: returnId,
+            batchNo: saleItem.batchAllocations?.[0]?.batchNo,
             createdBy: actor.id,
           });
+          if (saleItem.batchAllocations && saleItem.batchAllocations.length > 0) {
+            let remainingToRestore = req.quantityScaled;
+            for (const alloc of saleItem.batchAllocations) {
+              if (remainingToRestore <= 0) break;
+              const restoreQty = Math.min(remainingToRestore, alloc.quantityScaled);
+              this.upsertBatchStock({
+                productId: saleItem.productId,
+                warehouseId: params.warehouseId,
+                batchNo: alloc.batchNo,
+                quantityDeltaScaled: restoreQty,
+                unitCost: saleItem.unitCost,
+              });
+              remainingToRestore -= restoreQty;
+            }
+          }
+          if (saleItem.serialNumbers && saleItem.serialNumbers.length > 0) {
+            const count = req.quantityScaled / 1000;
+            const candidates = saleItem.serialNumbers.filter((sn) => {
+              const rec = this.state.serialNumbers.find((r) => r.serialNo === sn);
+              return rec && rec.status === 'sold' && rec.saleId === sale.id;
+            });
+            for (const sn of candidates.slice(0, count)) {
+              const rec = this.state.serialNumbers.find((r) => r.serialNo === sn)!;
+              rec.status = 'in_stock';
+              rec.saleId = undefined;
+              rec.updatedAt = nowIso();
+            }
+          }
           const itemCogs = minor(
             Number((BigInt(saleItem.unitCost) * BigInt(req.quantityScaled) + 500n) / 1000n)
           );

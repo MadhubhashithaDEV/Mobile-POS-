@@ -1,6 +1,7 @@
 import { sha256Hex } from '../../../core/src/security';
 import { MIGRATION_001_SQL } from './001_initial_schema';
 import { MIGRATION_002_SQL } from './002_indexes_and_triggers';
+import { MIGRATION_003_SQL } from './003_price_list_extensions';
 
 export interface MigrationDefinition {
   version: number;
@@ -21,6 +22,12 @@ export const MIGRATIONS: readonly MigrationDefinition[] = [
     name: '002_indexes_and_triggers',
     sql: MIGRATION_002_SQL,
     checksum: sha256Hex(MIGRATION_002_SQL),
+  },
+  {
+    version: 3,
+    name: '003_price_list_extensions',
+    sql: MIGRATION_003_SQL,
+    checksum: sha256Hex(MIGRATION_003_SQL),
   },
 ];
 

@@ -4,6 +4,7 @@ export * from './types';
 export * from './validation';
 export * from './security';
 export * from './pricing';
+export * from './price-resolution';
 export * from './payment-state-machine';
 export * from './business-modes';
 export * from './logger';
