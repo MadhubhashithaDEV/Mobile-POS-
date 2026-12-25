@@ -616,6 +616,31 @@ export interface SupplierPayment {
   createdBy: string;
 }
 
+export interface SupplierReturnItem {
+  id: string;
+  supplierReturnId: string;
+  productId: string;
+  quantityScaled: number;
+  unitCost: MinorUnits;
+  lineTotal: MinorUnits;
+  batchNo?: string;
+}
+
+export interface SupplierReturn {
+  id: string;
+  businessId: string;
+  supplierId: string;
+  warehouseId: string;
+  debitNoteNo: string;
+  settlementMode: 'ap_debit_note' | 'cash_refund';
+  totalAmount: MinorUnits;
+  reason: string;
+  items: SupplierReturnItem[];
+  allocatedInvoiceIds: string[];
+  createdBy: string;
+  createdAt: string;
+}
+
 export interface BankAccount {
   id: string;
   businessId: string;

@@ -166,7 +166,7 @@ flowchart LR
 - [x] **M8.3** Implement Goods Received Notes (`receiveGoods` atomically updating stock, weighted-average cost & AP journal).
 - [x] **M8.4** Implement Supplier Invoices & automatic AP / Inventory / Expense journal posting (auto-created on GRN + `createSupplierInvoice`).
 - [x] **M8.5** Implement Supplier Payments (cash/bank, partial/full FIFO or targeted invoice allocations via `recordSupplierPayment`).
-- [ ] **M8.6** Implement Supplier Returns (stock deduction + debit note/AP reversal journal).
+- [x] **M8.6** Implement Supplier Returns & Debit Notes (`createSupplierReturn`, `listSupplierReturns`, stock/batch deduction, `ap_debit_note` reducing AP invoices & GL `2000`, `cash_refund` posting DR `1000` / CR `1200`).
 - [ ] **M8.7** Build Purchasing mobile UI screens and integration tests.
 
 ---
@@ -233,7 +233,7 @@ flowchart LR
 | M5 | Printing & Peripheral Hardware Abstraction | Core Complete & Tested (Physical BT matrix `[!]`) |
 | M6 | Payment Orchestration & Provider Adapters | Core/Mocks Complete (Real acquirers `[!]`) |
 | M7 | Full Financial Accounting Engine | Complete & Tested (Cash Flow Statement enhancement pending) |
-| M8 | Purchasing & Supplier Management | Started (Suppliers & GRN done & tested) |
+| M8 | Purchasing & Supplier Management | Engine Complete & Tested (UI screens in M8.7 pending) |
 | M9 | CRM, Loyalty & Workforce | Pending (Basic customer/credit/loyalty in Repo) |
 | M10 | Industry-Specific Business Modes | Started (Mode engine done; vertical workflows pending) |
 | M11 | Reporting, Exports & Advanced Offline Ops | Pending |

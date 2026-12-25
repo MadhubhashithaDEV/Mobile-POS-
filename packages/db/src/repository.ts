@@ -83,6 +83,8 @@ import type {
   Supplier,
   SupplierInvoice,
   SupplierPayment,
+  SupplierReturn,
+  SupplierReturnItem,
   SyncEvent,
   TaxMode,
   TaxRule,
@@ -133,6 +135,7 @@ export interface PosStateSnapshot {
   purchaseOrders: PurchaseOrder[];
   supplierInvoices: SupplierInvoice[];
   supplierPayments: SupplierPayment[];
+  supplierReturns: SupplierReturn[];
   bankAccounts: BankAccount[];
   bankTransactions: BankTransaction[];
   bankReconciliations: BankReconciliation[];
@@ -180,6 +183,7 @@ function emptyState(): PosStateSnapshot {
     purchaseOrders: [],
     supplierInvoices: [],
     supplierPayments: [],
+    supplierReturns: [],
     bankAccounts: [],
     bankTransactions: [],
     bankReconciliations: [],
@@ -3081,6 +3085,184 @@ export class PosRepository {
     }
 
     return summaries;
+  }
+
+  // ---------------------------------------------------------------------------
+  // M8.6: Supplier Returns & Debit Notes
+  // ---------------------------------------------------------------------------
+
+  createSupplierReturn(params: {
+    actorId: string;
+    supplierId: string;
+    warehouseId: string;
+    reason: string;
+    settlementMode: 'ap_debit_note' | 'cash_refund';
+    invoiceId?: string;
+    lines: readonly {
+      productId: string;
+      quantityScaled: number;
+      unitCostOverride?: MinorUnits;
+      batchNo?: string;
+    }[];
+  }): SupplierReturn {
+    return this.runInTransaction(() => {
+      const business = this.requireBusiness();
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'purchasing.manage');
+      const supplier = this.state.suppliers.find((s) => s.id === params.supplierId);
+      if (!supplier) throw new Error(`Supplier not found: ${params.supplierId}`);
+      const warehouse = this.state.warehouses.find((w) => w.id === params.warehouseId);
+      if (!warehouse) throw new Error(`Warehouse not found: ${params.warehouseId}`);
+      if (params.lines.length === 0) {
+        throw new Error('Supplier return must contain at least one line.');
+      }
+      const reason = assertNonEmpty(params.reason, 'supplierReturn.reason');
+
+      const returnId = generateUuid();
+      const debitNoteNo = formatDocumentNumber('DN', this.state.supplierReturns.length + 1);
+      let totalAmount = minor(0);
+      const items: SupplierReturnItem[] = [];
+
+      for (const line of params.lines) {
+        assertSafePositiveInt(line.quantityScaled, 'quantityScaled');
+        const product = this.state.products.find((p) => p.id === line.productId);
+        if (!product) throw new Error(`Product not found: ${line.productId}`);
+        const bal = this.getOrCreateBalance(product.id, warehouse.id);
+        const unitCost = line.unitCostOverride ?? bal.avgUnitCost;
+        assertSafeNonNegativeInt(unitCost, 'unitCost');
+
+        if (product.trackingType === 'batch_expiry' || line.batchNo) {
+          if (!line.batchNo) {
+            throw new Error(`Batch number is required to return batch-tracked product "${product.name}".`);
+          }
+          this.upsertBatchStock({
+            productId: product.id,
+            warehouseId: warehouse.id,
+            batchNo: line.batchNo,
+            quantityDeltaScaled: -line.quantityScaled,
+            unitCost,
+          });
+        }
+
+        this.applyStockMovement({
+          productId: product.id,
+          warehouseId: warehouse.id,
+          movementType: 'supplier_return',
+          quantityDeltaScaled: -line.quantityScaled,
+          unitCost,
+          referenceType: 'supplier_return',
+          referenceId: returnId,
+          batchNo: line.batchNo,
+          notes: reason,
+          createdBy: actor.id,
+        });
+
+        const lineTotal = minor(
+          Number((BigInt(line.quantityScaled) * BigInt(unitCost) + 500n) / 1000n)
+        );
+        totalAmount = addMoney(totalAmount, lineTotal);
+        items.push({
+          id: generateUuid(),
+          supplierReturnId: returnId,
+          productId: product.id,
+          quantityScaled: line.quantityScaled,
+          unitCost,
+          lineTotal,
+          batchNo: line.batchNo,
+        });
+      }
+
+      const allocatedInvoiceIds: string[] = [];
+      if (params.settlementMode === 'ap_debit_note') {
+        const openBalance = this.getSupplierBalance(supplier.id);
+        if (totalAmount > openBalance) {
+          throw new Error(
+            `Debit note (${totalAmount}) exceeds supplier open AP balance (${openBalance}). Use cash_refund mode for paid invoices.`
+          );
+        }
+        const candidates = this.state.supplierInvoices
+          .filter((i) => {
+            if (i.supplierId !== supplier.id) return false;
+            if (i.status === 'paid' || i.status === 'cancelled') return false;
+            if (params.invoiceId && i.id !== params.invoiceId) return false;
+            return true;
+          })
+          .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+
+        if (params.invoiceId && candidates.length === 0) {
+          throw new Error(`No open balance found on supplier invoice ${params.invoiceId}.`);
+        }
+
+        let remaining = totalAmount;
+        for (const inv of candidates) {
+          if (remaining <= 0) break;
+          const invOpen = subMoney(inv.totalAmount, inv.paidAmount);
+          const apply = remaining < invOpen ? remaining : invOpen;
+          inv.paidAmount = addMoney(inv.paidAmount, apply);
+          remaining = subMoney(remaining, apply);
+          inv.status = inv.paidAmount >= inv.totalAmount ? 'paid' : 'partially_paid';
+          allocatedInvoiceIds.push(inv.id);
+        }
+        if (remaining > 0) {
+          throw new Error(`Could not allocate full debit note (${remaining} unallocated).`);
+        }
+
+        if (totalAmount > 0) {
+          this.postJournal({
+            sourceType: 'supplier_return',
+            sourceId: returnId,
+            description: `Debit note ${debitNoteNo} to ${supplier.name}: ${reason}`,
+            createdBy: actor.id,
+            lines: [
+              { accountCode: '2000', debit: totalAmount, credit: minor(0), currency: business.currency },
+              { accountCode: '1200', debit: minor(0), credit: totalAmount, currency: business.currency },
+            ],
+          });
+        }
+      } else {
+        if (totalAmount > 0) {
+          this.postJournal({
+            sourceType: 'supplier_return',
+            sourceId: returnId,
+            description: `Supplier cash refund ${debitNoteNo} from ${supplier.name}: ${reason}`,
+            createdBy: actor.id,
+            lines: [
+              { accountCode: '1000', debit: totalAmount, credit: minor(0), currency: business.currency },
+              { accountCode: '1200', debit: minor(0), credit: totalAmount, currency: business.currency },
+            ],
+          });
+        }
+      }
+
+      const sr: SupplierReturn = {
+        id: returnId,
+        businessId: business.id,
+        supplierId: supplier.id,
+        warehouseId: warehouse.id,
+        debitNoteNo,
+        settlementMode: params.settlementMode,
+        totalAmount,
+        reason,
+        items,
+        allocatedInvoiceIds,
+        createdBy: actor.id,
+        createdAt: nowIso(),
+      };
+      this.state.supplierReturns.push(sr);
+      this.recordAuditAndSync(actor.id, 'supplier.returned', 'supplier_return', returnId, {
+        debitNoteNo,
+        supplierId: supplier.id,
+        settlementMode: params.settlementMode,
+        totalAmount,
+      });
+      return clone(sr);
+    });
+  }
+
+  listSupplierReturns(supplierId?: string): SupplierReturn[] {
+    return clone(
+      this.state.supplierReturns.filter((r) => !supplierId || r.supplierId === supplierId)
+    );
   }
 
   // ---------------------------------------------------------------------------

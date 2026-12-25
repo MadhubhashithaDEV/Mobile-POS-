@@ -1622,6 +1622,116 @@ describe('M8.2 — Purchase Orders Lifecycle & Partial GRN Receiving', () => {
   });
 });
 
+describe('M8.6 — Supplier Returns & Debit Notes', () => {
+  it('deducts stock & batches, reduces AP via debit note matching GL 2000, supports cash refunds, and blocks over-returns', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Anuradhapura Pharmacy',
+      mode: 'pharmacy',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'AP',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const supplier = repo.createSupplier({ name: 'Lanka Pharma Wholesale', paymentTermsDays: 30 });
+    const prod = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'AMOX-250',
+      name: 'Amoxicillin 250mg Pack',
+      costPrice: parseMoney('400.00'),
+      basePrice: parseMoney('600.00'),
+      trackingType: 'batch_expiry',
+    });
+
+    repo.receiveGoods({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      warehouseId: setup.warehouse.id,
+      lines: [
+        {
+          productId: prod.id,
+          quantityScaled: 10000,
+          unitCost: parseMoney('400.00'),
+          batchNo: 'LOT-A1',
+          expiryDate: '2027-08-01',
+        },
+      ],
+    });
+    assert.equal(repo.getStockBalance(prod.id, setup.warehouse.id), 10000);
+    assert.equal(repo.getSupplierBalance(supplier.id), parseMoney('4000.00'));
+
+    // Missing batchNo rejected for batch-tracked return
+    assert.throws(() =>
+      repo.createSupplierReturn({
+        actorId: setup.owner.id,
+        supplierId: supplier.id,
+        warehouseId: setup.warehouse.id,
+        reason: 'Damaged seal',
+        settlementMode: 'ap_debit_note',
+        lines: [{ productId: prod.id, quantityScaled: 2000 }],
+      })
+    );
+
+    // Valid AP debit note return: 3 packs @ LKR 400 = LKR 1,200
+    const ret = repo.createSupplierReturn({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      warehouseId: setup.warehouse.id,
+      reason: 'Damaged outer boxes',
+      settlementMode: 'ap_debit_note',
+      lines: [{ productId: prod.id, quantityScaled: 3000, batchNo: 'LOT-A1' }],
+    });
+    assert.equal(ret.totalAmount, parseMoney('1200.00'));
+    assert.equal(repo.getStockBalance(prod.id, setup.warehouse.id), 7000);
+    assert.equal(repo.getBatches(prod.id)[0]!.quantityScaled, 7000);
+    assert.equal(repo.getSupplierBalance(supplier.id), parseMoney('2800.00'));
+
+    // GL 2000 matches supplier balance exactly
+    const tb1 = repo.getTrialBalance();
+    assert.equal(tb1.isBalanced, true);
+    assert.equal(tb1.rows.find((r) => r.accountCode === '2000')!.netDebit, minor(-280000));
+
+    // Settle remaining AP invoice in full, then return 1 more pack as cash_refund
+    repo.recordSupplierPayment({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      amount: parseMoney('2800.00'),
+      paymentMethod: 'cash',
+    });
+    // AP debit note must now fail (open balance is 0)
+    assert.throws(() =>
+      repo.createSupplierReturn({
+        actorId: setup.owner.id,
+        supplierId: supplier.id,
+        warehouseId: setup.warehouse.id,
+        reason: 'Extra return',
+        settlementMode: 'ap_debit_note',
+        lines: [{ productId: prod.id, quantityScaled: 1000, batchNo: 'LOT-A1' }],
+      })
+    );
+    const cashRet = repo.createSupplierReturn({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      warehouseId: setup.warehouse.id,
+      reason: 'Short shelf-life return',
+      settlementMode: 'cash_refund',
+      lines: [{ productId: prod.id, quantityScaled: 1000, batchNo: 'LOT-A1' }],
+    });
+    assert.equal(cashRet.totalAmount, parseMoney('400.00'));
+    assert.equal(repo.getStockBalance(prod.id, setup.warehouse.id), 6000);
+    assert.equal(repo.listSupplierReturns(supplier.id).length, 2);
+    assert.equal(repo.getTrialBalance().isBalanced, true);
+    assert.equal(repo.getBalanceSheet().isBalanced, true);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [
