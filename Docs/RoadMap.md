@@ -149,7 +149,7 @@ flowchart LR
 - [x] **M7.2** Implement journal posting, reversal-only corrections (`reverseJournalEntry`), and immutability enforcement.
 - [x] **M7.3** Implement Cash Sessions (`openCashSession` / `closeCashSession` with over/short variance journal posting).
 - [x] **M7.4** Implement Expense recording (`recordExpense`) with automatic journal posting.
-- [ ] **M7.5** Implement Accounts Receivable (customer credit sales, customer ledger, payment allocation, aging summary).
+- [x] **M7.5** Implement Accounts Receivable (cumulative credit-limit enforcement, `customerLedger`, partial/FIFO `recordCustomerPayment`, GL `1100` reconciliation, `getAccountsReceivableAging`).
 - [ ] **M7.6** Implement Accounts Payable (supplier invoices, due dates, payment allocations, aging summary).
 - [ ] **M7.7** Implement Bank Accounts & Bank Reconciliation workflow (import/manual bank txns, match/reconcile).
 - [x] **M7.8** Implement Financial Statements engine: Trial Balance, Profit & Loss, and Balance Sheet (`computeTrialBalance`, `computeProfitAndLoss`, `computeBalanceSheet`). *(Cash Flow Statement pending.)*

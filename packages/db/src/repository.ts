@@ -41,7 +41,9 @@ import type {
   CartLineInput,
   CashSession,
   Category,
+  AgingBucketSummary,
   Customer,
+  CustomerLedgerEntry,
   DefaultRoleName,
   DeviceRecord,
   Expense,
@@ -118,6 +120,7 @@ export interface PosStateSnapshot {
   batches: BatchRecord[];
   serialNumbers: SerialNumberRecord[];
   customers: Customer[];
+  customerLedger: CustomerLedgerEntry[];
   suppliers: Supplier[];
   accounts: Account[];
   journalEntries: JournalEntry[];
@@ -158,6 +161,7 @@ function emptyState(): PosStateSnapshot {
     batches: [],
     serialNumbers: [],
     customers: [],
+    customerLedger: [],
     suppliers: [],
     accounts: [],
     journalEntries: [],
@@ -1669,6 +1673,7 @@ export class PosRepository {
 
       let paidVerifiedTotal = minor(0);
       let pendingPaymentTotal = minor(0);
+      let creditInThisSale = minor(0);
 
       const salePayments: SalePayment[] = input.payments.map((p) => {
         assertSafePositiveInt(p.amount, 'payment.amount');
@@ -1710,9 +1715,14 @@ export class PosRepository {
           }
           const customer = this.state.customers.find((c) => c.id === input.customerId);
           if (!customer) throw new Error('Selected customer not found.');
-          if (p.amount > customer.creditLimit) {
-            throw new Error(`Customer credit limit (${customer.creditLimit}) exceeded.`);
+          const existingBalance = this.getCustomerBalance(customer.id);
+          const projectedBalance = addMoney(addMoney(existingBalance, creditInThisSale), p.amount);
+          if (projectedBalance > customer.creditLimit) {
+            throw new Error(
+              `Customer credit limit (${customer.creditLimit}) exceeded: current balance ${existingBalance}, requested ${addMoney(creditInThisSale, p.amount)}.`
+            );
           }
+          creditInThisSale = addMoney(creditInThisSale, p.amount);
           finalState = 'PENDING';
           pendingPaymentTotal = addMoney(pendingPaymentTotal, p.amount);
         } else if (p.method === 'external_terminal' && p.offlineTerminalApproval) {
@@ -1919,10 +1929,26 @@ export class PosRepository {
         balanceDue,
         items: saleItems,
         payments: salePayments,
-        createdAt: ts,
+        createdAt: input.asOfIso ?? ts,
       };
       this.state.sales.push(sale);
       this.state.activeCart = [];
+
+      // Record immutable customer AR ledger debit for credit portion of this sale
+      if (creditInThisSale > 0 && input.customerId) {
+        this.state.customerLedger.push({
+          id: generateUuid(),
+          customerId: input.customerId,
+          sourceType: 'credit_sale',
+          sourceId: sale.id,
+          debit: creditInThisSale,
+          credit: minor(0),
+          reference: receiptNo,
+          memo: `Credit sale ${receiptNo}`,
+          createdBy: cashier.id,
+          createdAt: input.asOfIso ?? ts,
+        });
+      }
 
       // Update open cash session if cash received
       const openSession = this.state.cashSessions.find(
@@ -2397,6 +2423,215 @@ export class PosRepository {
       });
       return clone(settlement);
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // M7.5: Accounts Receivable (Customer Ledger, Collections & Aging)
+  // ---------------------------------------------------------------------------
+
+  getCustomerBalance(customerId: string): MinorUnits {
+    let total = 0n;
+    for (const entry of this.state.customerLedger) {
+      if (entry.customerId !== customerId) continue;
+      total += BigInt(entry.debit) - BigInt(entry.credit);
+    }
+    return minor(Number(total));
+  }
+
+  getCustomerLedger(customerId: string): CustomerLedgerEntry[] {
+    return clone(this.state.customerLedger.filter((e) => e.customerId === customerId));
+  }
+
+  recordCustomerPayment(params: {
+    actorId: string;
+    customerId: string;
+    amount: MinorUnits;
+    paymentMethod: PaymentMethodType;
+    reference?: string;
+    saleId?: string;
+    registerId?: string;
+    paidAt?: string;
+  }): { ledgerEntry: CustomerLedgerEntry; newBalance: MinorUnits; allocatedSales: string[] } {
+    return this.runInTransaction(() => {
+      const business = this.requireBusiness();
+      const actor = this.requireUser(params.actorId);
+      if (
+        !actor.permissions.includes('sales.credit') &&
+        !actor.permissions.includes('finance.reconcile')
+      ) {
+        assertPermission(actor, 'finance.reconcile');
+      }
+      const customer = this.state.customers.find((c) => c.id === params.customerId);
+      if (!customer) throw new Error(`Customer not found: ${params.customerId}`);
+      assertSafePositiveInt(params.amount, 'payment.amount');
+
+      const currentBalance = this.getCustomerBalance(customer.id);
+      if (params.amount > currentBalance) {
+        throw new Error(
+          `Payment (${params.amount}) exceeds customer outstanding AR balance (${currentBalance}).`
+        );
+      }
+
+      const ts = params.paidAt ?? nowIso();
+      let remaining = params.amount;
+      const allocatedSales: string[] = [];
+
+      const candidateSales = this.state.sales
+        .filter((s) => {
+          if (s.customerId !== customer.id) return false;
+          if (params.saleId && s.id !== params.saleId) return false;
+          return s.payments.some((p) => p.method === 'customer_credit' && p.state === 'PENDING');
+        })
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+      if (params.saleId && candidateSales.length === 0) {
+        throw new Error(`No open credit balance found on sale ${params.saleId}.`);
+      }
+
+      for (const sale of candidateSales) {
+        if (remaining <= 0) break;
+        let touched = false;
+        const prevStatus = sale.status;
+
+        for (const sp of sale.payments) {
+          if (remaining <= 0) break;
+          if (sp.method !== 'customer_credit' || sp.state !== 'PENDING') continue;
+          const alreadyCollected = sp.collectedAmount ?? minor(0);
+          const spOpen = subMoney(sp.amount, alreadyCollected);
+          if (spOpen <= 0) continue;
+
+          const apply = remaining < spOpen ? remaining : spOpen;
+          sp.collectedAmount = addMoney(alreadyCollected, apply);
+          remaining = subMoney(remaining, apply);
+
+          sale.paidVerifiedTotal = addMoney(sale.paidVerifiedTotal, apply);
+          sale.pendingPaymentTotal = subMoney(sale.pendingPaymentTotal, apply);
+          sale.balanceDue = subMoney(sale.grandTotal, sale.paidVerifiedTotal);
+          if (sp.collectedAmount >= sp.amount) {
+            sp.state = transitionPaymentState(sp.state, 'VERIFIED', {
+              method: 'customer_credit',
+              verifiedByProvider: true,
+              source: 'bank_reconcile',
+            });
+          }
+          touched = true;
+        }
+
+        if (touched) {
+          if (
+            sale.status !== 'refunded' &&
+            sale.status !== 'partially_refunded' &&
+            sale.status !== 'voided'
+          ) {
+            sale.status =
+              sale.balanceDue === 0
+                ? 'completed'
+                : sale.paidVerifiedTotal > 0
+                  ? 'partially_paid'
+                  : 'pending_payment';
+          }
+          if (prevStatus !== 'completed' && sale.status === 'completed') {
+            customer.loyaltyPoints += Math.floor(sale.grandTotal / 10000);
+          }
+          allocatedSales.push(sale.id);
+        }
+      }
+
+      if (remaining > 0) {
+        throw new Error(`Could not allocate full AR payment (${remaining} unallocated).`);
+      }
+
+      const ledgerEntry: CustomerLedgerEntry = {
+        id: generateUuid(),
+        customerId: customer.id,
+        sourceType: 'payment',
+        sourceId: allocatedSales[0] ?? customer.id,
+        debit: minor(0),
+        credit: params.amount,
+        reference: params.reference,
+        memo: `AR payment via ${params.paymentMethod}`,
+        createdBy: actor.id,
+        createdAt: ts,
+      };
+      this.state.customerLedger.push(ledgerEntry);
+
+      const debitAccount = params.paymentMethod === 'cash' ? '1000' : '1020';
+      this.postJournal({
+        sourceType: 'customer_payment',
+        sourceId: ledgerEntry.id,
+        description: `AR collection from ${customer.name}`,
+        createdBy: actor.id,
+        postingDate: ts.slice(0, 10),
+        lines: [
+          { accountCode: debitAccount, debit: params.amount, credit: minor(0), currency: business.currency },
+          { accountCode: '1100', debit: minor(0), credit: params.amount, currency: business.currency },
+        ],
+      });
+
+      if (params.paymentMethod === 'cash' && params.registerId) {
+        const openSession = this.state.cashSessions.find(
+          (s) => s.registerId === params.registerId && s.status === 'open'
+        );
+        if (openSession) {
+          openSession.expectedClosingAmount = addMoney(
+            openSession.expectedClosingAmount,
+            params.amount
+          );
+        }
+      }
+
+      const newBalance = this.getCustomerBalance(customer.id);
+      this.recordAuditAndSync(actor.id, 'ar.payment_received', 'customer', customer.id, {
+        amount: params.amount,
+        method: params.paymentMethod,
+        newBalance,
+        allocatedSales,
+      });
+
+      return { ledgerEntry: clone(ledgerEntry), newBalance, allocatedSales };
+    });
+  }
+
+  getAccountsReceivableAging(asOfDate: string = nowIso().slice(0, 10)): AgingBucketSummary[] {
+    const asOfMs = new Date(`${asOfDate}T00:00:00Z`).getTime();
+    const summaries: AgingBucketSummary[] = [];
+
+    for (const customer of this.state.customers) {
+      let b0 = 0;
+      let b31 = 0;
+      let b61 = 0;
+      let b90 = 0;
+
+      for (const sale of this.state.sales) {
+        if (sale.customerId !== customer.id) continue;
+        for (const sp of sale.payments) {
+          if (sp.method !== 'customer_credit' || sp.state !== 'PENDING') continue;
+          const open = sp.amount - (sp.collectedAmount ?? 0);
+          if (open <= 0) continue;
+          const saleMs = new Date(`${sale.createdAt.slice(0, 10)}T00:00:00Z`).getTime();
+          const ageDays = Math.max(0, Math.floor((asOfMs - saleMs) / 86400000));
+          if (ageDays <= 30) b0 += open;
+          else if (ageDays <= 60) b31 += open;
+          else if (ageDays <= 90) b61 += open;
+          else b90 += open;
+        }
+      }
+
+      const total = b0 + b31 + b61 + b90;
+      if (total > 0) {
+        summaries.push({
+          entityId: customer.id,
+          entityName: customer.name,
+          current0To30: minor(b0),
+          days31To60: minor(b31),
+          days61To90: minor(b61),
+          over90Days: minor(b90),
+          totalOutstanding: minor(total),
+        });
+      }
+    }
+
+    return summaries;
   }
 
   // ---------------------------------------------------------------------------

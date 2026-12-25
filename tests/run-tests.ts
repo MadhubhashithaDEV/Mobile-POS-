@@ -1155,6 +1155,136 @@ describe('M6.7 — Payment Reconciliation & Settlement Recording', () => {
   });
 });
 
+describe('M7.5 — Accounts Receivable (Customer Ledger, Collections & Aging)', () => {
+  it('enforces cumulative credit limits, allocates partial/FIFO collections, computes aging buckets, and matches GL 1100', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Kandy Distributors',
+      mode: 'wholesale',
+      language: 'en',
+      taxMode: 'none',
+      allowCreditSales: true,
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Kandy',
+      branchCode: 'KD',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const customer = repo.createCustomer({
+      name: 'Saman Stores',
+      creditLimit: parseMoney('10000.00'),
+    });
+    const item = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'FLOUR-1',
+      name: 'Wheat Flour 1kg',
+      costPrice: parseMoney('150.00'),
+      basePrice: parseMoney('1000.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: item.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 100000,
+      unitCost: parseMoney('150.00'),
+    });
+
+    // Sale 1 (oldest, 100 days ago relative to 2026-12-26): LKR 4,000 credit
+    const s1 = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      customerId: customer.id,
+      asOfIso: '2026-09-17T00:00:00Z',
+      lines: [{ productId: item.id, quantityScaled: 4000 }],
+      payments: [{ method: 'customer_credit', amount: parseMoney('4000.00'), isVerified: false }],
+    });
+    // Sale 2 (45 days ago): LKR 4,000 credit -> total AR = 8,000
+    const s2 = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      customerId: customer.id,
+      asOfIso: '2026-11-11T00:00:00Z',
+      lines: [{ productId: item.id, quantityScaled: 4000 }],
+      payments: [{ method: 'customer_credit', amount: parseMoney('4000.00'), isVerified: false }],
+    });
+    // Sale 3 (today): LKR 3,000 credit must FAIL cumulative limit (8,000 + 3,000 > 10,000)
+    assert.throws(
+      () =>
+        repo.completeSale({
+          cashierId: setup.owner.id,
+          registerId: setup.register.id,
+          warehouseId: setup.warehouse.id,
+          customerId: customer.id,
+          asOfIso: '2026-12-26T00:00:00Z',
+          lines: [{ productId: item.id, quantityScaled: 3000 }],
+          payments: [{ method: 'customer_credit', amount: parseMoney('3000.00'), isVerified: false }],
+        }),
+      /credit limit/i
+    );
+    // Sale 3 with LKR 2,000 succeeds -> total AR = 10,000 (exact limit)
+    const s3 = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      customerId: customer.id,
+      asOfIso: '2026-12-26T00:00:00Z',
+      lines: [{ productId: item.id, quantityScaled: 2000 }],
+      payments: [{ method: 'customer_credit', amount: parseMoney('2000.00'), isVerified: false }],
+    });
+    assert.equal(repo.getCustomerBalance(customer.id), parseMoney('10000.00'));
+
+    // Aging before collection: 2,000 current (0-30d), 4,000 (31-60d), 4,000 (90+d)
+    const aging1 = repo.getAccountsReceivableAging('2026-12-26')[0]!;
+    assert.equal(aging1.current0To30, parseMoney('2000.00'));
+    assert.equal(aging1.days31To60, parseMoney('4000.00'));
+    assert.equal(aging1.days61To90, minor(0));
+    assert.equal(aging1.over90Days, parseMoney('4000.00'));
+    assert.equal(aging1.totalOutstanding, parseMoney('10000.00'));
+
+    // Overpayment rejected
+    assert.throws(() =>
+      repo.recordCustomerPayment({
+        actorId: setup.owner.id,
+        customerId: customer.id,
+        amount: parseMoney('12000.00'),
+        paymentMethod: 'cash',
+      })
+    );
+
+    // Partial FIFO payment of LKR 5,500 -> fully settles s1 (4,000) & partially settles s2 (1,500)
+    const col1 = repo.recordCustomerPayment({
+      actorId: setup.owner.id,
+      customerId: customer.id,
+      amount: parseMoney('5500.00'),
+      paymentMethod: 'cash',
+    });
+    assert.equal(col1.newBalance, parseMoney('4500.00'));
+    assert.deepEqual(col1.allocatedSales, [s1.id, s2.id]);
+
+    const snapAfter = repo.getSnapshot();
+    assert.equal(snapAfter.sales.find((s) => s.id === s1.id)!.status, 'completed');
+    assert.equal(snapAfter.sales.find((s) => s.id === s2.id)!.status, 'partially_paid');
+    assert.equal(snapAfter.sales.find((s) => s.id === s2.id)!.balanceDue, parseMoney('2500.00'));
+    assert.equal(snapAfter.sales.find((s) => s.id === s3.id)!.status, 'pending_payment');
+
+    // Ledger entry count: 3 debits + 1 credit
+    assert.equal(repo.getCustomerLedger(customer.id).length, 4);
+
+    // GL account 1100 matches customer AR balance exactly & statements balance
+    const tb = repo.getTrialBalance();
+    const bs = repo.getBalanceSheet();
+    assert.equal(tb.isBalanced, true);
+    assert.equal(bs.isBalanced, true);
+    assert.equal(tb.rows.find((r) => r.accountCode === '1100')!.netDebit, parseMoney('4500.00'));
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

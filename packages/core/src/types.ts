@@ -345,6 +345,29 @@ export interface Customer {
   createdAt: string;
 }
 
+export interface CustomerLedgerEntry {
+  id: string;
+  customerId: string;
+  sourceType: 'credit_sale' | 'payment' | 'refund_credit' | 'adjustment';
+  sourceId: string;
+  debit: MinorUnits;
+  credit: MinorUnits;
+  reference?: string;
+  memo?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface AgingBucketSummary {
+  entityId: string;
+  entityName: string;
+  current0To30: MinorUnits;
+  days31To60: MinorUnits;
+  days61To90: MinorUnits;
+  over90Days: MinorUnits;
+  totalOutstanding: MinorUnits;
+}
+
 export interface Account {
   id: string;
   businessId: string;
@@ -433,6 +456,7 @@ export interface SalePayment {
   paymentTransactionId: string;
   method: PaymentMethodType;
   amount: MinorUnits;
+  collectedAmount?: MinorUnits;
   state: PaymentState;
   reference?: string;
   changeGiven: MinorUnits;
