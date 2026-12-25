@@ -162,7 +162,7 @@ flowchart LR
 **Goal:** End-to-end purchase-to-stock-to-ledger workflow.
 
 - [x] **M8.1** Implement Supplier creation (`createSupplier`).
-- [ ] **M8.2** Implement Purchase Orders (draft, approved, partially received, received, cancelled).
+- [x] **M8.2** Implement Purchase Orders (`createPurchaseOrder`, `approvePurchaseOrder`, `cancelPurchaseOrder`, `listPurchaseOrders`, linked partial receiving in `receiveGoods` with over-receipt guard).
 - [x] **M8.3** Implement Goods Received Notes (`receiveGoods` atomically updating stock, weighted-average cost & AP journal).
 - [x] **M8.4** Implement Supplier Invoices & automatic AP / Inventory / Expense journal posting (auto-created on GRN + `createSupplierInvoice`).
 - [x] **M8.5** Implement Supplier Payments (cash/bank, partial/full FIFO or targeted invoice allocations via `recordSupplierPayment`).

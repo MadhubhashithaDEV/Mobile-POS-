@@ -1523,6 +1523,105 @@ describe('M7.7 — Bank Accounts & Bank Reconciliation', () => {
   });
 });
 
+describe('M8.2 — Purchase Orders Lifecycle & Partial GRN Receiving', () => {
+  it('enforces draft -> approved -> partially_received -> received, blocks over-receipt and invalid cancels, and keeps ledger balanced', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Kurunegala Wholesale',
+      mode: 'wholesale',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'KR',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const supplier = repo.createSupplier({ name: 'Ceylon Mills', paymentTermsDays: 14 });
+    const prod = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'DHAL-1KG',
+      name: 'Red Dhal 1kg',
+      costPrice: parseMoney('280.00'),
+      basePrice: parseMoney('360.00'),
+    });
+
+    const po = repo.createPurchaseOrder({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      lines: [{ productId: prod.id, orderedQtyScaled: 10000, unitCost: parseMoney('280.00') }],
+      notes: 'Weekly restock',
+    });
+    assert.equal(po.status, 'draft');
+    assert.equal(po.totalAmount, parseMoney('2800.00'));
+
+    // Cannot receive against draft PO
+    assert.throws(() =>
+      repo.receiveGoods({
+        actorId: setup.owner.id,
+        supplierId: supplier.id,
+        warehouseId: setup.warehouse.id,
+        purchaseOrderId: po.id,
+        lines: [{ productId: prod.id, quantityScaled: 4000, unitCost: parseMoney('280.00') }],
+      })
+    );
+
+    const approved = repo.approvePurchaseOrder(setup.owner.id, po.id);
+    assert.equal(approved.status, 'approved');
+
+    // First partial shipment: 4 kg
+    repo.receiveGoods({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      warehouseId: setup.warehouse.id,
+      purchaseOrderId: po.id,
+      lines: [{ productId: prod.id, quantityScaled: 4000, unitCost: parseMoney('280.00') }],
+    });
+    assert.equal(repo.listPurchaseOrders(supplier.id)[0]!.status, 'partially_received');
+
+    // Cannot cancel once partially received
+    assert.throws(() => repo.cancelPurchaseOrder(setup.owner.id, po.id));
+
+    // Over-receipt blocked (only 6 kg remaining)
+    assert.throws(() =>
+      repo.receiveGoods({
+        actorId: setup.owner.id,
+        supplierId: supplier.id,
+        warehouseId: setup.warehouse.id,
+        purchaseOrderId: po.id,
+        lines: [{ productId: prod.id, quantityScaled: 7000, unitCost: parseMoney('280.00') }],
+      })
+    );
+
+    // Final shipment: 6 kg -> PO becomes received
+    repo.receiveGoods({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      warehouseId: setup.warehouse.id,
+      purchaseOrderId: po.id,
+      lines: [{ productId: prod.id, quantityScaled: 6000, unitCost: parseMoney('280.00') }],
+    });
+    assert.equal(repo.listPurchaseOrders(supplier.id)[0]!.status, 'received');
+    assert.equal(repo.getStockBalance(prod.id, setup.warehouse.id), 10000);
+    assert.equal(repo.getSupplierBalance(supplier.id), parseMoney('2800.00'));
+
+    // Cancel draft PO works cleanly
+    const po2 = repo.createPurchaseOrder({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      lines: [{ productId: prod.id, orderedQtyScaled: 5000, unitCost: parseMoney('280.00') }],
+    });
+    assert.equal(repo.cancelPurchaseOrder(setup.owner.id, po2.id).status, 'cancelled');
+
+    assert.equal(repo.getTrialBalance().isBalanced, true);
+    assert.equal(repo.getBalanceSheet().isBalanced, true);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

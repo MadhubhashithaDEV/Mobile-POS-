@@ -61,6 +61,9 @@ import type {
   Product,
   ProductPrice,
   ProductTrackingType,
+  PurchaseOrder,
+  PurchaseOrderLine,
+  PurchaseOrderStatus,
   Register,
   Sale,
   SaleItem,
@@ -127,6 +130,7 @@ export interface PosStateSnapshot {
   customers: Customer[];
   customerLedger: CustomerLedgerEntry[];
   suppliers: Supplier[];
+  purchaseOrders: PurchaseOrder[];
   supplierInvoices: SupplierInvoice[];
   supplierPayments: SupplierPayment[];
   bankAccounts: BankAccount[];
@@ -173,6 +177,7 @@ function emptyState(): PosStateSnapshot {
     customers: [],
     customerLedger: [],
     suppliers: [],
+    purchaseOrders: [],
     supplierInvoices: [],
     supplierPayments: [],
     bankAccounts: [],
@@ -1483,11 +1488,127 @@ export class PosRepository {
     return supplier;
   }
 
+  // ---------------------------------------------------------------------------
+  // M8.2: Purchase Orders Lifecycle
+  // ---------------------------------------------------------------------------
+
+  createPurchaseOrder(params: {
+    actorId: string;
+    supplierId: string;
+    lines: readonly { productId: string; orderedQtyScaled: number; unitCost: MinorUnits }[];
+    notes?: string;
+  }): PurchaseOrder {
+    return this.runInTransaction(() => {
+      const business = this.requireBusiness();
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'purchasing.manage');
+      const supplier = this.state.suppliers.find((s) => s.id === params.supplierId);
+      if (!supplier) throw new Error(`Supplier not found: ${params.supplierId}`);
+      if (params.lines.length === 0) {
+        throw new Error('Purchase order must contain at least one line.');
+      }
+
+      const poId = generateUuid();
+      const orderNo = formatDocumentNumber('PO', this.state.purchaseOrders.length + 1);
+      const ts = nowIso();
+      let totalAmount = minor(0);
+      const seenProducts = new Set<string>();
+
+      const lines: PurchaseOrderLine[] = params.lines.map((l) => {
+        if (seenProducts.has(l.productId)) {
+          throw new Error(`Duplicate product line in PO: ${l.productId}`);
+        }
+        seenProducts.add(l.productId);
+        const product = this.state.products.find((p) => p.id === l.productId);
+        if (!product) throw new Error(`Product not found: ${l.productId}`);
+        assertSafePositiveInt(l.orderedQtyScaled, 'orderedQtyScaled');
+        assertSafeNonNegativeInt(l.unitCost, 'unitCost');
+
+        const lineTotal = minor(
+          Number((BigInt(l.orderedQtyScaled) * BigInt(l.unitCost) + 500n) / 1000n)
+        );
+        totalAmount = addMoney(totalAmount, lineTotal);
+        return {
+          id: generateUuid(),
+          purchaseOrderId: poId,
+          productId: product.id,
+          orderedQtyScaled: l.orderedQtyScaled,
+          receivedQtyScaled: 0,
+          unitCost: l.unitCost,
+        };
+      });
+
+      const po: PurchaseOrder = {
+        id: poId,
+        businessId: business.id,
+        supplierId: supplier.id,
+        orderNo,
+        status: 'draft',
+        totalAmount,
+        lines,
+        notes: params.notes,
+        createdBy: actor.id,
+        createdAt: ts,
+        updatedAt: ts,
+      };
+      this.state.purchaseOrders.push(po);
+      this.recordAuditAndSync(actor.id, 'po.created', 'purchase_order', po.id, {
+        orderNo,
+        supplierId: supplier.id,
+        totalAmount,
+      });
+      return clone(po);
+    });
+  }
+
+  approvePurchaseOrder(actorId: string, purchaseOrderId: string): PurchaseOrder {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'purchasing.manage');
+    const po = this.state.purchaseOrders.find((p) => p.id === purchaseOrderId);
+    if (!po) throw new Error(`Purchase order not found: ${purchaseOrderId}`);
+    if (po.status !== 'draft') {
+      throw new Error(`Only draft POs can be approved (current: ${po.status}).`);
+    }
+    po.status = 'approved';
+    po.approvedBy = actor.id;
+    po.updatedAt = nowIso();
+    this.recordAuditAndSync(actor.id, 'po.approved', 'purchase_order', po.id, {
+      orderNo: po.orderNo,
+    });
+    return clone(po);
+  }
+
+  cancelPurchaseOrder(actorId: string, purchaseOrderId: string): PurchaseOrder {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'purchasing.manage');
+    const po = this.state.purchaseOrders.find((p) => p.id === purchaseOrderId);
+    if (!po) throw new Error(`Purchase order not found: ${purchaseOrderId}`);
+    if (po.status === 'partially_received' || po.status === 'received') {
+      throw new Error(`Cannot cancel PO ${po.orderNo} with status "${po.status}".`);
+    }
+    po.status = 'cancelled';
+    po.updatedAt = nowIso();
+    this.recordAuditAndSync(actor.id, 'po.cancelled', 'purchase_order', po.id, {
+      orderNo: po.orderNo,
+    });
+    return clone(po);
+  }
+
+  listPurchaseOrders(supplierId?: string, status?: PurchaseOrderStatus): PurchaseOrder[] {
+    return clone(
+      this.state.purchaseOrders.filter(
+        (p) =>
+          (!supplierId || p.supplierId === supplierId) && (!status || p.status === status)
+      )
+    );
+  }
+
   /** M8.3: Goods Received Note atomically updating stock, weighted-average cost & AP ledger. */
   receiveGoods(params: {
     actorId: string;
     supplierId: string;
     warehouseId: string;
+    purchaseOrderId?: string;
     receivedAt?: string;
     lines: readonly {
       productId: string;
@@ -1505,6 +1626,23 @@ export class PosRepository {
       const supplier = this.state.suppliers.find((s) => s.id === params.supplierId);
       if (!supplier) throw new Error(`Supplier not found: ${params.supplierId}`);
       if (params.lines.length === 0) throw new Error('GRN must contain at least one line.');
+
+      const linkedPo = params.purchaseOrderId
+        ? this.state.purchaseOrders.find((p) => p.id === params.purchaseOrderId)
+        : undefined;
+      if (params.purchaseOrderId && !linkedPo) {
+        throw new Error(`Purchase order not found: ${params.purchaseOrderId}`);
+      }
+      if (linkedPo) {
+        if (linkedPo.supplierId !== supplier.id) {
+          throw new Error(`Purchase order ${linkedPo.orderNo} belongs to a different supplier.`);
+        }
+        if (linkedPo.status !== 'approved' && linkedPo.status !== 'partially_received') {
+          throw new Error(
+            `Purchase order ${linkedPo.orderNo} cannot receive goods in status "${linkedPo.status}".`
+          );
+        }
+      }
 
       const grnId = generateUuid();
       const grnNo = formatDocumentNumber('GRN', this.state.stockMovements.length + 1);
@@ -1553,6 +1691,26 @@ export class PosRepository {
           Number((BigInt(line.quantityScaled) * BigInt(line.unitCost) + 500n) / 1000n)
         );
         totalCost = addMoney(totalCost, lineValue);
+
+        if (linkedPo) {
+          const poLine = linkedPo.lines.find((pl) => pl.productId === line.productId);
+          if (!poLine) {
+            throw new Error(`Product ${product.sku} is not listed on PO ${linkedPo.orderNo}.`);
+          }
+          const remainingPoQty = poLine.orderedQtyScaled - poLine.receivedQtyScaled;
+          if (line.quantityScaled > remainingPoQty) {
+            throw new Error(
+              `Receiving ${line.quantityScaled / 1000} exceeds remaining ordered quantity (${remainingPoQty / 1000}) on PO ${linkedPo.orderNo}.`
+            );
+          }
+          poLine.receivedQtyScaled += line.quantityScaled;
+        }
+      }
+
+      if (linkedPo) {
+        const allReceived = linkedPo.lines.every((pl) => pl.receivedQtyScaled >= pl.orderedQtyScaled);
+        linkedPo.status = allReceived ? 'received' : 'partially_received';
+        linkedPo.updatedAt = nowIso();
       }
 
       let invoiceId: string | undefined;

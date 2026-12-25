@@ -554,6 +554,37 @@ export interface Supplier {
   createdAt: string;
 }
 
+export type PurchaseOrderStatus =
+  | 'draft'
+  | 'approved'
+  | 'partially_received'
+  | 'received'
+  | 'cancelled';
+
+export interface PurchaseOrderLine {
+  id: string;
+  purchaseOrderId: string;
+  productId: string;
+  orderedQtyScaled: number;
+  receivedQtyScaled: number;
+  unitCost: MinorUnits;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  businessId: string;
+  supplierId: string;
+  orderNo: string;
+  status: PurchaseOrderStatus;
+  totalAmount: MinorUnits;
+  lines: PurchaseOrderLine[];
+  notes?: string;
+  createdBy: string;
+  approvedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type SupplierInvoiceStatus = 'open' | 'partially_paid' | 'paid' | 'cancelled';
 
 export interface SupplierInvoice {
