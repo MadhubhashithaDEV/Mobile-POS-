@@ -1,0 +1,19 @@
+{
+  "name": "mobile-pos-system",
+  "version": "0.1.0",
+  "private": true,
+  "description": "All-in-One Offline-First Mobile POS for Sri Lanka (LKR, EN/SI/TA)",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.verify.json --noEmit",
+    "build:packages": "tsc -p tsconfig.verify.json",
+    "test": "tsc -p tsconfig.verify.json && node --test dist/tests/run-tests.js",
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\""
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

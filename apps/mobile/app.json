@@ -1,0 +1,40 @@
+{
+  "expo": {
+    "name": "SriLanka POS",
+    "slug": "srilanka-mobile-pos",
+    "version": "0.1.0",
+    "scheme": "slpos",
+    "orientation": "default",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "lk.mobilepos.app",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Camera is used to scan product barcodes and QR codes.",
+        "NSBluetoothAlwaysUsageDescription": "Bluetooth is used to connect to 80mm thermal receipt printers.",
+        "NFCReaderUsageDescription": "NFC is used only with supported contactless peripherals and certified providers."
+      }
+    },
+    "android": {
+      "package": "lk.mobilepos.app",
+      "permissions": [
+        "CAMERA",
+        "BLUETOOTH",
+        "BLUETOOTH_ADMIN",
+        "BLUETOOTH_CONNECT",
+        "BLUETOOTH_SCAN",
+        "NFC"
+      ]
+    },
+    "plugins": [
+      "expo-router",
+      "expo-sqlite",
+      "expo-secure-store",
+      "expo-camera"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

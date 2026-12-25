@@ -1,0 +1,456 @@
+import type { BasisPoints, CurrencyCode, MinorUnits } from './money';
+
+export type LocaleCode = 'en' | 'si' | 'ta';
+
+export type BusinessMode =
+  | 'retail'
+  | 'supermarket'
+  | 'restaurant'
+  | 'cafe'
+  | 'wholesale'
+  | 'pharmacy'
+  | 'service'
+  | 'general';
+
+export type TaxMode = 'inclusive' | 'exclusive' | 'none';
+
+export type PermissionKey =
+  | 'sales.create'
+  | 'sales.discount'
+  | 'sales.void'
+  | 'sales.refund'
+  | 'sales.credit'
+  | 'inventory.view'
+  | 'inventory.manage'
+  | 'inventory.adjust'
+  | 'inventory.transfer'
+  | 'purchasing.manage'
+  | 'finance.view'
+  | 'finance.post_journal'
+  | 'finance.expenses'
+  | 'finance.reconcile'
+  | 'cash.open_shift'
+  | 'cash.close_shift'
+  | 'customers.manage'
+  | 'reports.view'
+  | 'employees.manage'
+  | 'restaurant.manage'
+  | 'hardware.manage'
+  | 'settings.manage'
+  | 'backup.manage';
+
+export type DefaultRoleName =
+  | 'owner'
+  | 'administrator'
+  | 'manager'
+  | 'cashier'
+  | 'accountant'
+  | 'inventory_manager'
+  | 'waiter';
+
+export type ProductTrackingType = 'standard' | 'batch_expiry' | 'serial' | 'service' | 'weighted';
+
+export type StockMovementType =
+  | 'opening_stock'
+  | 'purchase_receipt'
+  | 'sale_issue'
+  | 'sale_return'
+  | 'supplier_return'
+  | 'adjustment_in'
+  | 'adjustment_out'
+  | 'transfer_in'
+  | 'transfer_out'
+  | 'recipe_consumption'
+  | 'count_variance';
+
+export type PaymentMethodType =
+  | 'cash'
+  | 'lankaqr'
+  | 'bank_transfer'
+  | 'card'
+  | 'nfc_softpos'
+  | 'external_terminal'
+  | 'customer_credit'
+  | 'gift_card';
+
+export type PaymentState =
+  | 'CREATED'
+  | 'PENDING'
+  | 'VERIFIED'
+  | 'FAILED'
+  | 'UNKNOWN'
+  | 'CANCELLED';
+
+export type SaleStatus =
+  | 'completed'
+  | 'partially_paid'
+  | 'pending_payment'
+  | 'partially_refunded'
+  | 'refunded'
+  | 'voided';
+
+export type AccountType = 'asset' | 'liability' | 'equity' | 'revenue' | 'cogs' | 'expense';
+
+export type JournalStatus = 'draft' | 'posted' | 'reversed';
+
+export type SyncEventStatus = 'pending' | 'synced' | 'failed' | 'conflict';
+
+export interface Business {
+  id: string;
+  name: string;
+  legalName: string;
+  registrationNo?: string;
+  taxRegistrationNo?: string;
+  currency: CurrencyCode;
+  timezone: string;
+  mode: BusinessMode;
+  status: 'active' | 'inactive';
+  createdAt: string;
+}
+
+export interface BusinessSettings {
+  businessId: string;
+  language: LocaleCode;
+  taxMode: TaxMode;
+  allowNegativeStock: boolean;
+  allowCreditSales: boolean;
+  receiptFooter: string;
+  offlinePolicy: 'standalone_only' | 'optional_sync';
+}
+
+export interface Branch {
+  id: string;
+  businessId: string;
+  name: string;
+  code: string;
+  address?: string;
+  phone?: string;
+  status: 'active' | 'inactive';
+}
+
+export interface Register {
+  id: string;
+  branchId: string;
+  name: string;
+  receiptPrefix: string;
+  sequence: number;
+  status: 'active' | 'inactive';
+}
+
+export interface DeviceRecord {
+  id: string;
+  registerId: string;
+  deviceName: string;
+  platform: 'android' | 'ios' | 'node' | 'other';
+  lastActiveAt: string;
+}
+
+export interface User {
+  id: string;
+  businessId: string;
+  name: string;
+  username: string;
+  pinHash: string;
+  pinSalt: string;
+  role: DefaultRoleName;
+  permissions: PermissionKey[];
+  status: 'active' | 'inactive' | 'locked';
+  failedPinAttempts: number;
+  lockedUntil?: string;
+  createdAt: string;
+}
+
+export interface Category {
+  id: string;
+  businessId: string;
+  name: string;
+  parentId?: string;
+  sortOrder: number;
+}
+
+export interface Unit {
+  id: string;
+  businessId: string;
+  code: string;
+  name: string;
+  isBase: boolean;
+  baseUnitId?: string;
+  conversionFactorScaled: number; // relative to QTY_SCALE (1000 = 1.0)
+}
+
+export interface TaxRule {
+  id: string;
+  businessId: string;
+  name: string;
+  code: string;
+  rateBps: BasisPoints;
+  isActive: boolean;
+}
+
+export interface Product {
+  id: string;
+  businessId: string;
+  sku: string;
+  name: string;
+  description?: string;
+  categoryId?: string;
+  unitId?: string;
+  taxId?: string;
+  costPrice: MinorUnits;
+  basePrice: MinorUnits;
+  trackingType: ProductTrackingType;
+  reorderPointScaled: number;
+  barcodes: string[];
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Warehouse {
+  id: string;
+  branchId: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export interface StockBalance {
+  productId: string;
+  warehouseId: string;
+  quantityScaled: number;
+  reservedQuantityScaled: number;
+  avgUnitCost: MinorUnits;
+  updatedAt: string;
+}
+
+export interface StockMovement {
+  id: string;
+  productId: string;
+  warehouseId: string;
+  movementType: StockMovementType;
+  quantityScaled: number; // positive = in, negative = out
+  unitCost: MinorUnits;
+  referenceType: string;
+  referenceId: string;
+  batchNo?: string;
+  expiryDate?: string;
+  notes?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface Customer {
+  id: string;
+  businessId: string;
+  name: string;
+  phone?: string;
+  email?: string;
+  creditLimit: MinorUnits;
+  loyaltyPoints: number;
+  createdAt: string;
+}
+
+export interface Account {
+  id: string;
+  businessId: string;
+  code: string;
+  name: string;
+  type: AccountType;
+  isSystem: boolean;
+}
+
+export interface JournalLineInput {
+  accountCode: string;
+  debit: MinorUnits;
+  credit: MinorUnits;
+  currency: CurrencyCode;
+  memo?: string;
+}
+
+export interface JournalLine {
+  id: string;
+  journalEntryId: string;
+  accountId: string;
+  accountCode: string;
+  debit: MinorUnits;
+  credit: MinorUnits;
+  currency: CurrencyCode;
+  memo?: string;
+}
+
+export interface JournalEntry {
+  id: string;
+  businessId: string;
+  entryNo: string;
+  sourceType: string;
+  sourceId: string;
+  status: JournalStatus;
+  postingDate: string;
+  description: string;
+  reversesEntryId?: string;
+  createdBy: string;
+  createdAt: string;
+  lines: JournalLine[];
+}
+
+export interface CartLineInput {
+  productId: string;
+  quantityScaled: number;
+  unitPriceOverride?: MinorUnits;
+  discountType?: 'fixed' | 'bps';
+  discountValue?: number;
+  notes?: string;
+}
+
+export interface PaymentAllocationInput {
+  method: PaymentMethodType;
+  amount: MinorUnits;
+  reference?: string;
+  tenderedAmount?: MinorUnits;
+  isVerified: boolean;
+  providerId?: string;
+  offlineTerminalApproval?: boolean;
+}
+
+export interface SaleItem {
+  id: string;
+  saleId: string;
+  productId: string;
+  skuSnapshot: string;
+  nameSnapshot: string;
+  quantityScaled: number;
+  unitPrice: MinorUnits;
+  unitCost: MinorUnits;
+  lineSubtotal: MinorUnits;
+  discountAmount: MinorUnits;
+  taxAmount: MinorUnits;
+  lineTotal: MinorUnits;
+  taxRateBps: BasisPoints;
+}
+
+export interface SalePayment {
+  id: string;
+  saleId: string;
+  paymentTransactionId: string;
+  method: PaymentMethodType;
+  amount: MinorUnits;
+  state: PaymentState;
+  reference?: string;
+  changeGiven: MinorUnits;
+  offlineTerminalApproval: boolean;
+}
+
+export interface Sale {
+  id: string;
+  businessId: string;
+  branchId: string;
+  registerId: string;
+  cashierId: string;
+  customerId?: string;
+  receiptNo: string;
+  status: SaleStatus;
+  currency: CurrencyCode;
+  subtotal: MinorUnits;
+  discountTotal: MinorUnits;
+  taxTotal: MinorUnits;
+  grandTotal: MinorUnits;
+  paidVerifiedTotal: MinorUnits;
+  pendingPaymentTotal: MinorUnits;
+  balanceDue: MinorUnits;
+  items: SaleItem[];
+  payments: SalePayment[];
+  createdAt: string;
+}
+
+export interface SaleReturnItem {
+  id: string;
+  returnId: string;
+  saleItemId: string;
+  productId: string;
+  quantityScaled: number;
+  refundAmount: MinorUnits;
+  restock: boolean;
+}
+
+export interface SaleReturn {
+  id: string;
+  saleId: string;
+  receiptNo: string;
+  reason: string;
+  refundTotal: MinorUnits;
+  refundMethod: PaymentMethodType;
+  items: SaleReturnItem[];
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface HeldOrder {
+  id: string;
+  registerId: string;
+  label: string;
+  customerId?: string;
+  lines: CartLineInput[];
+  cartDiscountType?: 'fixed' | 'bps';
+  cartDiscountValue?: number;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface CashSession {
+  id: string;
+  registerId: string;
+  cashierId: string;
+  openingAmount: MinorUnits;
+  expectedClosingAmount: MinorUnits;
+  countedClosingAmount?: MinorUnits;
+  varianceAmount?: MinorUnits;
+  status: 'open' | 'closed';
+  openedAt: string;
+  closedAt?: string;
+}
+
+export interface Expense {
+  id: string;
+  businessId: string;
+  category: string;
+  description: string;
+  amount: MinorUnits;
+  paymentMethod: PaymentMethodType;
+  expenseDate: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface Supplier {
+  id: string;
+  businessId: string;
+  name: string;
+  phone?: string;
+  email?: string;
+  paymentTermsDays: number;
+  createdAt: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  businessId: string;
+  userId: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  payloadJson: string;
+  createdAt: string;
+}
+
+export interface SyncEvent {
+  id: string;
+  localSeq: number;
+  deviceId: string;
+  userId: string;
+  entityType: string;
+  entityId: string;
+  eventType: string;
+  payloadJson: string;
+  status: SyncEventStatus;
+  reversesEventId?: string;
+  createdAt: string;
+}
