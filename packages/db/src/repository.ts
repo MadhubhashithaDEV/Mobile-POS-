@@ -56,6 +56,8 @@ import type {
   JournalEntry,
   JournalLineInput,
   LocaleCode,
+  LoyaltyProgram,
+  LoyaltyTransaction,
   PaymentAllocationInput,
   PaymentMethodType,
   PriceList,
@@ -134,6 +136,8 @@ export interface PosStateSnapshot {
   customers: Customer[];
   customerGroups: CustomerGroup[];
   customerLedger: CustomerLedgerEntry[];
+  loyaltyProgram: LoyaltyProgram | null;
+  loyaltyTransactions: LoyaltyTransaction[];
   suppliers: Supplier[];
   purchaseOrders: PurchaseOrder[];
   supplierInvoices: SupplierInvoice[];
@@ -183,6 +187,8 @@ function emptyState(): PosStateSnapshot {
     customers: [],
     customerGroups: [],
     customerLedger: [],
+    loyaltyProgram: null,
+    loyaltyTransactions: [],
     suppliers: [],
     purchaseOrders: [],
     supplierInvoices: [],
@@ -1637,6 +1643,191 @@ export class PosRepository {
   }
 
   // ---------------------------------------------------------------------------
+  // M9.2: Loyalty Program, Accrual, Redemption & Immutable Points Ledger
+  // ---------------------------------------------------------------------------
+
+  configureLoyaltyProgram(params: {
+    actorId: string;
+    name: string;
+    earnMinorPerPoint: MinorUnits;
+    redeemMinorPerPoint: MinorUnits;
+    minRedeemPoints?: number;
+    isActive?: boolean;
+  }): LoyaltyProgram {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'settings.manage');
+    const business = this.requireBusiness();
+    assertSafePositiveInt(params.earnMinorPerPoint, 'loyalty.earnMinorPerPoint');
+    assertSafePositiveInt(params.redeemMinorPerPoint, 'loyalty.redeemMinorPerPoint');
+    const minRedeemPoints = params.minRedeemPoints ?? 0;
+    assertSafeNonNegativeInt(minRedeemPoints, 'loyalty.minRedeemPoints');
+
+    const program: LoyaltyProgram = {
+      id: this.state.loyaltyProgram?.id ?? generateUuid(),
+      businessId: business.id,
+      name: assertNonEmpty(params.name, 'loyalty.name'),
+      earnMinorPerPoint: params.earnMinorPerPoint,
+      redeemMinorPerPoint: params.redeemMinorPerPoint,
+      minRedeemPoints,
+      isActive: params.isActive ?? true,
+      updatedAt: nowIso(),
+    };
+    this.state.loyaltyProgram = program;
+    this.recordAuditAndSync(actor.id, 'loyalty.configured', 'loyalty_program', program.id, {
+      name: program.name,
+      earnMinorPerPoint: program.earnMinorPerPoint,
+      redeemMinorPerPoint: program.redeemMinorPerPoint,
+      minRedeemPoints: program.minRedeemPoints,
+      isActive: program.isActive,
+    });
+    return clone(program);
+  }
+
+  getLoyaltyProgram(): LoyaltyProgram | null {
+    return this.state.loyaltyProgram ? clone(this.state.loyaltyProgram) : null;
+  }
+
+  getLoyaltyHistory(customerId: string): LoyaltyTransaction[] {
+    return clone(this.state.loyaltyTransactions.filter((t) => t.customerId === customerId));
+  }
+
+  private accrueSaleLoyaltyPoints(
+    customerId: string,
+    saleId: string,
+    grandTotal: MinorUnits,
+    createdBy: string
+  ): number {
+    const customer = this.state.customers.find((c) => c.id === customerId);
+    if (!customer) return 0;
+    const program = this.state.loyaltyProgram;
+    if (program && !program.isActive) return 0;
+
+    const earnMinorPerPoint = program?.earnMinorPerPoint ?? minor(10000); // default: 1 pt per LKR 100
+    const points = Math.floor(grandTotal / earnMinorPerPoint);
+    if (points <= 0) return 0;
+
+    customer.loyaltyPoints += points;
+    this.state.loyaltyTransactions.push({
+      id: generateUuid(),
+      customerId: customer.id,
+      type: 'earn',
+      pointsDelta: points,
+      monetaryValue: grandTotal,
+      referenceType: 'sale',
+      referenceId: saleId,
+      memo: `Points earned on sale`,
+      createdBy,
+      createdAt: nowIso(),
+    });
+    return points;
+  }
+
+  adjustLoyaltyPoints(params: {
+    actorId: string;
+    customerId: string;
+    pointsDelta: number;
+    reason: string;
+  }): LoyaltyTransaction {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'customers.manage');
+      const customer = this.state.customers.find((c) => c.id === params.customerId);
+      if (!customer) throw new Error(`Customer not found: ${params.customerId}`);
+      if (!Number.isSafeInteger(params.pointsDelta) || params.pointsDelta === 0) {
+        throw new Error('pointsDelta must be a non-zero safe integer.');
+      }
+      const next = customer.loyaltyPoints + params.pointsDelta;
+      if (next < 0) {
+        throw new Error(
+          `Cannot adjust points below zero (current: ${customer.loyaltyPoints}, delta: ${params.pointsDelta}).`
+        );
+      }
+      const reason = assertNonEmpty(params.reason, 'loyalty.reason');
+      customer.loyaltyPoints = next;
+      const txn: LoyaltyTransaction = {
+        id: generateUuid(),
+        customerId: customer.id,
+        type: 'adjust',
+        pointsDelta: params.pointsDelta,
+        referenceType: 'adjustment',
+        referenceId: generateUuid(),
+        memo: reason,
+        createdBy: actor.id,
+        createdAt: nowIso(),
+      };
+      this.state.loyaltyTransactions.push(txn);
+      this.recordAuditAndSync(actor.id, 'loyalty.adjusted', 'customer', customer.id, {
+        pointsDelta: params.pointsDelta,
+        newBalance: next,
+        reason,
+      });
+      return clone(txn);
+    });
+  }
+
+  redeemLoyaltyPoints(params: {
+    actorId: string;
+    customerId: string;
+    points: number;
+    referenceId?: string;
+    memo?: string;
+  }): {
+    pointsRedeemed: number;
+    discountValue: MinorUnits;
+    newBalance: number;
+    transaction: LoyaltyTransaction;
+  } {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'sales.create');
+      const customer = this.state.customers.find((c) => c.id === params.customerId);
+      if (!customer) throw new Error(`Customer not found: ${params.customerId}`);
+      const program = this.state.loyaltyProgram;
+      if (!program || !program.isActive) {
+        throw new Error('No active loyalty program configured.');
+      }
+      assertSafePositiveInt(params.points, 'loyalty.points');
+      if (params.points < program.minRedeemPoints) {
+        throw new Error(
+          `Minimum redemption is ${program.minRedeemPoints} points (requested: ${params.points}).`
+        );
+      }
+      if (params.points > customer.loyaltyPoints) {
+        throw new Error(
+          `Insufficient loyalty points (available: ${customer.loyaltyPoints}, requested: ${params.points}).`
+        );
+      }
+
+      const discountValue = minor(Number(BigInt(params.points) * BigInt(program.redeemMinorPerPoint)));
+      customer.loyaltyPoints -= params.points;
+      const txn: LoyaltyTransaction = {
+        id: generateUuid(),
+        customerId: customer.id,
+        type: 'redeem',
+        pointsDelta: -params.points,
+        monetaryValue: discountValue,
+        referenceType: 'redemption',
+        referenceId: params.referenceId ?? generateUuid(),
+        memo: params.memo ?? `Redeemed ${params.points} points`,
+        createdBy: actor.id,
+        createdAt: nowIso(),
+      };
+      this.state.loyaltyTransactions.push(txn);
+      this.recordAuditAndSync(actor.id, 'loyalty.redeemed', 'customer', customer.id, {
+        pointsRedeemed: params.points,
+        discountValue,
+        newBalance: customer.loyaltyPoints,
+      });
+      return {
+        pointsRedeemed: params.points,
+        discountValue,
+        newBalance: customer.loyaltyPoints,
+        transaction: clone(txn),
+      };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // M8.2: Purchase Orders Lifecycle
   // ---------------------------------------------------------------------------
 
@@ -2328,12 +2519,9 @@ export class PosRepository {
         );
       }
 
-      // Accrue loyalty points (1 point per LKR 100 spent)
+      // Accrue loyalty points via configurable program & immutable ledger
       if (input.customerId && status === 'completed') {
-        const customer = this.state.customers.find((c) => c.id === input.customerId);
-        if (customer) {
-          customer.loyaltyPoints += Math.floor(pricing.grandTotal / 10000);
-        }
+        this.accrueSaleLoyaltyPoints(input.customerId, sale.id, pricing.grandTotal, cashier.id);
       }
 
       this.recordAuditAndSync(cashier.id, 'sale.completed', 'sale', sale.id, {
@@ -2489,6 +2677,53 @@ export class PosRepository {
 
       const newRefundedSum = addMoney(alreadyRefundedTotal, refundTotal);
       sale.status = newRefundedSum >= sale.grandTotal ? 'refunded' : 'partially_refunded';
+
+      // Reverse proportional loyalty points earned on this sale
+      if (sale.customerId && sale.grandTotal > 0) {
+        const earnedForSale = this.state.loyaltyTransactions
+          .filter(
+            (t) =>
+              t.customerId === sale.customerId &&
+              t.type === 'earn' &&
+              t.referenceType === 'sale' &&
+              t.referenceId === sale.id
+          )
+          .reduce((acc, t) => acc + t.pointsDelta, 0);
+        if (earnedForSale > 0) {
+          const alreadyReversed = this.state.loyaltyTransactions
+            .filter(
+              (t) =>
+                t.customerId === sale.customerId &&
+                t.type === 'refund_reversal' &&
+                t.referenceType === 'sale' &&
+                t.referenceId === sale.id
+            )
+            .reduce((acc, t) => acc + Math.abs(t.pointsDelta), 0);
+          const targetReversed = Number(
+            (BigInt(earnedForSale) * BigInt(newRefundedSum)) / BigInt(sale.grandTotal)
+          );
+          const customer = this.state.customers.find((c) => c.id === sale.customerId);
+          const rawDelta = targetReversed - alreadyReversed;
+          const deltaToReverse = customer
+            ? Math.min(rawDelta, Math.max(0, customer.loyaltyPoints))
+            : 0;
+          if (customer && deltaToReverse > 0) {
+            customer.loyaltyPoints -= deltaToReverse;
+            this.state.loyaltyTransactions.push({
+              id: generateUuid(),
+              customerId: customer.id,
+              type: 'refund_reversal',
+              pointsDelta: -deltaToReverse,
+              monetaryValue: refundTotal,
+              referenceType: 'sale',
+              referenceId: sale.id,
+              memo: `Points reversed on refund ${saleReturn.receiptNo}`,
+              createdBy: actor.id,
+              createdAt: nowIso(),
+            });
+          }
+        }
+      }
 
       this.recordAuditAndSync(actor.id, 'sale.refunded', 'sale_return', returnId, {
         saleId: sale.id,
@@ -2704,10 +2939,12 @@ export class PosRepository {
           matchedSale.status === 'completed' &&
           matchedSale.customerId
         ) {
-          const customer = this.state.customers.find((c) => c.id === matchedSale!.customerId);
-          if (customer) {
-            customer.loyaltyPoints += Math.floor(matchedSale.grandTotal / 10000);
-          }
+          this.accrueSaleLoyaltyPoints(
+            matchedSale.customerId,
+            matchedSale.id,
+            matchedSale.grandTotal,
+            actor.id
+          );
         }
 
         grossTotal = addMoney(grossTotal, matchedPayment.amount);
@@ -2895,7 +3132,7 @@ export class PosRepository {
                   : 'pending_payment';
           }
           if (prevStatus !== 'completed' && sale.status === 'completed') {
-            customer.loyaltyPoints += Math.floor(sale.grandTotal / 10000);
+            this.accrueSaleLoyaltyPoints(customer.id, sale.id, sale.grandTotal, actor.id);
           }
           allocatedSales.push(sale.id);
         }

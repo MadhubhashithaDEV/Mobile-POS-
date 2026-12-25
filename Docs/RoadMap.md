@@ -175,7 +175,7 @@ flowchart LR
 **Goal:** Customer relationships, credit/loyalty, staff management, and approval governance.
 
 - [x] **M9.1** Implement Customer CRUD, addresses, groups with default bps discounts, credit-limit management, and cumulative credit-limit enforcement at checkout (`createCustomerGroup`, `createCustomer`, `updateCustomer`, `addCustomerAddress`, `searchCustomers`, auto group discount).
-- [ ] **M9.2** Implement Loyalty Programs, rules, points accrual on sale, redemption at checkout, and ledger history.
+- [x] **M9.2** Implement Loyalty Programs, rules, points accrual on sale, redemption, refund reversals, and immutable ledger history (`configureLoyaltyProgram`, `redeemLoyaltyPoints`, `adjustLoyaltyPoints`, `getLoyaltyHistory`).
 - [ ] **M9.3** Implement Gift Cards (issuance, balance check, redemption, liability journal entry).
 - [ ] **M9.4** Implement Promotions & Coupons engine (rule evaluation, redemption tracking).
 - [ ] **M9.5** Implement Employee management, custom Roles & Permissions matrix UI, and PIN reset/lockout management.

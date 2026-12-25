@@ -1830,6 +1830,136 @@ describe('M9.1 — Customer CRUD, Groups, Addresses & Group Discounts', () => {
   });
 });
 
+describe('M9.2 — Loyalty Program, Accrual, Redemption & Immutable Ledger', () => {
+  it('supports custom earn/redeem rates, min-redeem & balance guards, refund reversals, and keeps ledger sum exact', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Kandy Bakers',
+      mode: 'cafe',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Kandy',
+      branchCode: 'KB',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const cashier = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Nadeesha',
+      username: 'nadeesha',
+      pin: '5678',
+      role: 'cashier',
+    });
+
+    // Cashier cannot configure loyalty program (settings.manage required)
+    assert.throws(() =>
+      repo.configureLoyaltyProgram({
+        actorId: cashier.id,
+        name: 'Rewards',
+        earnMinorPerPoint: parseMoney('50.00'),
+        redeemMinorPerPoint: parseMoney('1.00'),
+      })
+    );
+
+    // 1 point per LKR 50 spent, each point worth LKR 2.00, min redeem 20 points
+    const prog = repo.configureLoyaltyProgram({
+      actorId: setup.owner.id,
+      name: 'Gold Rewards',
+      earnMinorPerPoint: parseMoney('50.00'),
+      redeemMinorPerPoint: parseMoney('2.00'),
+      minRedeemPoints: 20,
+      isActive: true,
+    });
+    assert.equal(repo.getLoyaltyProgram()!.id, prog.id);
+
+    const cust = repo.createCustomer({ name: 'Tharindu', phone: '0719876543' });
+    const cake = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'CAKE-1',
+      name: 'Ribbon Cake 1kg',
+      costPrice: parseMoney('1000.00'),
+      basePrice: parseMoney('2500.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: cake.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 10000,
+      unitCost: parseMoney('1000.00'),
+    });
+
+    // Sale of 2 cakes = LKR 5,000 -> earns 100 points
+    const sale = repo.completeSale({
+      cashierId: cashier.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      customerId: cust.id,
+      lines: [{ productId: cake.id, quantityScaled: 2000 }],
+      payments: [{ method: 'cash', amount: parseMoney('5000.00'), isVerified: true }],
+    });
+    assert.equal(repo.searchCustomers('Tharindu')[0]!.loyaltyPoints, 100);
+
+    // Below minRedeemPoints (10 < 20) rejected
+    assert.throws(() =>
+      repo.redeemLoyaltyPoints({ actorId: cashier.id, customerId: cust.id, points: 10 })
+    );
+    // Above available balance rejected
+    assert.throws(() =>
+      repo.redeemLoyaltyPoints({ actorId: cashier.id, customerId: cust.id, points: 150 })
+    );
+
+    // Redeem 30 points -> worth LKR 60.00, leaves 70 points
+    const red = repo.redeemLoyaltyPoints({
+      actorId: cashier.id,
+      customerId: cust.id,
+      points: 30,
+    });
+    assert.equal(red.discountValue, parseMoney('60.00'));
+    assert.equal(red.newBalance, 70);
+
+    // Bonus adjustment +10 points -> 80 points
+    repo.adjustLoyaltyPoints({
+      actorId: setup.owner.id,
+      customerId: cust.id,
+      pointsDelta: 10,
+      reason: 'Birthday bonus',
+    });
+    // Cannot adjust below zero
+    assert.throws(() =>
+      repo.adjustLoyaltyPoints({
+        actorId: setup.owner.id,
+        customerId: cust.id,
+        pointsDelta: -200,
+        reason: 'Invalid',
+      })
+    );
+    assert.equal(repo.searchCustomers('Tharindu')[0]!.loyaltyPoints, 80);
+
+    // Partial refund (1 of 2 cakes = 50% of sale) reverses 50 points -> 30 points left
+    repo.processRefund({
+      actorId: setup.owner.id,
+      saleId: sale.id,
+      warehouseId: setup.warehouse.id,
+      reason: 'Returned one cake',
+      refundMethod: 'cash',
+      items: [{ saleItemId: sale.items[0]!.id, quantityScaled: 1000, restock: true }],
+    });
+    const finalBalance = repo.searchCustomers('Tharindu')[0]!.loyaltyPoints;
+    assert.equal(finalBalance, 30);
+
+    // Invariant: sum(loyaltyTransactions.pointsDelta) === customer.loyaltyPoints
+    const history = repo.getLoyaltyHistory(cust.id);
+    assert.equal(history.length, 4);
+    const ledgerSum = history.reduce((acc, t) => acc + t.pointsDelta, 0);
+    assert.equal(ledgerSum, finalBalance);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

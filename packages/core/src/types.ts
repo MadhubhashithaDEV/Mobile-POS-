@@ -376,6 +376,32 @@ export interface CustomerLedgerEntry {
   createdAt: string;
 }
 
+export interface LoyaltyProgram {
+  id: string;
+  businessId: string;
+  name: string;
+  earnMinorPerPoint: MinorUnits; // e.g. 10000 = 1 point per LKR 100.00
+  redeemMinorPerPoint: MinorUnits; // e.g. 100 = LKR 1.00 value per point
+  minRedeemPoints: number;
+  isActive: boolean;
+  updatedAt: string;
+}
+
+export type LoyaltyTransactionType = 'earn' | 'redeem' | 'adjust' | 'refund_reversal';
+
+export interface LoyaltyTransaction {
+  id: string;
+  customerId: string;
+  type: LoyaltyTransactionType;
+  pointsDelta: number; // positive = added, negative = deducted
+  monetaryValue?: MinorUnits;
+  referenceType: string;
+  referenceId: string;
+  memo?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
 export interface AgingBucketSummary {
   entityId: string;
   entityName: string;
