@@ -1960,6 +1960,138 @@ describe('M9.2 — Loyalty Program, Accrual, Redemption & Immutable Ledger', () 
   });
 });
 
+describe('M9.3 — Gift Cards (Issuance, Balance & GL 2200 Liability)', () => {
+  it('recognizes deferred liability on issuance, blocks expired/over-redeem, supports split redemption, and reconciles GL 2200', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Colombo Gift House',
+      mode: 'retail',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'CG',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const prod = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'MUG-1',
+      name: 'Ceramic Mug',
+      costPrice: parseMoney('300.00'),
+      basePrice: parseMoney('1000.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: prod.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 20000,
+      unitCost: parseMoney('300.00'),
+    });
+
+    // Issue LKR 5,000 gift card -> DR 1000 Cash, CR 2200 Liability (zero revenue!)
+    const card = repo.issueGiftCard({
+      actorId: setup.owner.id,
+      code: 'gift-2026-01',
+      amount: parseMoney('5000.00'),
+      paymentMethod: 'cash',
+      expiresAt: '2027-12-31',
+    });
+    assert.equal(card.code, 'GIFT-2026-01');
+    assert.throws(() =>
+      repo.issueGiftCard({
+        actorId: setup.owner.id,
+        code: 'GIFT-2026-01',
+        amount: parseMoney('1000.00'),
+        paymentMethod: 'cash',
+      })
+    );
+    assert.equal(repo.getProfitAndLoss().revenue, minor(0));
+    assert.equal(
+      repo.getTrialBalance().rows.find((r) => r.accountCode === '2200')!.netDebit,
+      minor(-500000)
+    );
+
+    // Expired card blocked
+    repo.issueGiftCard({
+      actorId: setup.owner.id,
+      code: 'GIFT-OLD',
+      amount: parseMoney('1000.00'),
+      paymentMethod: 'cash',
+      expiresAt: '2025-01-01',
+    });
+    assert.throws(
+      () =>
+        repo.completeSale({
+          cashierId: setup.owner.id,
+          registerId: setup.register.id,
+          warehouseId: setup.warehouse.id,
+          asOfIso: '2026-12-26T00:00:00Z',
+          lines: [{ productId: prod.id, quantityScaled: 1000 }],
+          payments: [{ method: 'gift_card', amount: parseMoney('1000.00'), reference: 'GIFT-OLD', isVerified: false }],
+        }),
+      /expired/i
+    );
+
+    // Over-redemption blocked & rolls back cleanly
+    assert.throws(
+      () =>
+        repo.completeSale({
+          cashierId: setup.owner.id,
+          registerId: setup.register.id,
+          warehouseId: setup.warehouse.id,
+          asOfIso: '2026-12-26T00:00:00Z',
+          lines: [{ productId: prod.id, quantityScaled: 6000 }],
+          payments: [{ method: 'gift_card', amount: parseMoney('6000.00'), reference: 'GIFT-2026-01', isVerified: false }],
+        }),
+      /insufficient/i
+    );
+    assert.equal(repo.getGiftCard('GIFT-2026-01')!.balance, parseMoney('5000.00'));
+
+    // Split payment: LKR 2,000 gift card + LKR 1,000 cash for LKR 3,000 sale
+    const s1 = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      asOfIso: '2026-12-26T00:00:00Z',
+      lines: [{ productId: prod.id, quantityScaled: 3000 }],
+      payments: [
+        { method: 'gift_card', amount: parseMoney('2000.00'), reference: 'GIFT-2026-01', isVerified: false },
+        { method: 'cash', amount: parseMoney('1000.00'), isVerified: true },
+      ],
+    });
+    assert.equal(s1.status, 'completed');
+    assert.equal(repo.getGiftCard('GIFT-2026-01')!.balance, parseMoney('3000.00'));
+    assert.equal(repo.getGiftCard('GIFT-2026-01')!.status, 'active');
+
+    // Redeem remaining LKR 3,000 -> status becomes 'redeemed'
+    repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      asOfIso: '2026-12-26T00:00:00Z',
+      lines: [{ productId: prod.id, quantityScaled: 3000 }],
+      payments: [
+        { method: 'gift_card', amount: parseMoney('3000.00'), reference: 'GIFT-2026-01', isVerified: false },
+      ],
+    });
+    assert.equal(repo.getGiftCard('GIFT-2026-01')!.balance, minor(0));
+    assert.equal(repo.getGiftCard('GIFT-2026-01')!.status, 'redeemed');
+    assert.equal(repo.getGiftCardHistory('GIFT-2026-01').length, 3);
+
+    // GL 2200 equals sum of ALL issued unredeemed card balances (GIFT-OLD LKR 1,000)
+    const totalCardBalances = repo.listGiftCards().reduce((acc, g) => acc + g.balance, 0);
+    const tb = repo.getTrialBalance();
+    assert.equal(tb.isBalanced, true);
+    assert.equal(repo.getBalanceSheet().isBalanced, true);
+    assert.equal(tb.rows.find((r) => r.accountCode === '2200')!.netDebit, minor(-totalCardBalances));
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

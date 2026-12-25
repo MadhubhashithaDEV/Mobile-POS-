@@ -402,6 +402,33 @@ export interface LoyaltyTransaction {
   createdAt: string;
 }
 
+export type GiftCardStatus = 'active' | 'redeemed' | 'cancelled' | 'expired';
+
+export interface GiftCard {
+  id: string;
+  businessId: string;
+  code: string;
+  initialAmount: MinorUnits;
+  balance: MinorUnits;
+  currency: CurrencyCode;
+  customerId?: string;
+  expiresAt?: string; // YYYY-MM-DD
+  status: GiftCardStatus;
+  issuedBy: string;
+  issuedAt: string;
+}
+
+export interface GiftCardTransaction {
+  id: string;
+  giftCardId: string;
+  type: 'issue' | 'redeem' | 'refund';
+  amountDelta: MinorUnits; // positive = load/refund, negative = redeem
+  referenceType: string;
+  referenceId: string;
+  createdBy: string;
+  createdAt: string;
+}
+
 export interface AgingBucketSummary {
   entityId: string;
   entityName: string;

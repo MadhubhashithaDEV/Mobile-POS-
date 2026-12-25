@@ -52,6 +52,8 @@ import type {
   DefaultRoleName,
   DeviceRecord,
   Expense,
+  GiftCard,
+  GiftCardTransaction,
   HeldOrder,
   JournalEntry,
   JournalLineInput,
@@ -138,6 +140,8 @@ export interface PosStateSnapshot {
   customerLedger: CustomerLedgerEntry[];
   loyaltyProgram: LoyaltyProgram | null;
   loyaltyTransactions: LoyaltyTransaction[];
+  giftCards: GiftCard[];
+  giftCardTransactions: GiftCardTransaction[];
   suppliers: Supplier[];
   purchaseOrders: PurchaseOrder[];
   supplierInvoices: SupplierInvoice[];
@@ -189,6 +193,8 @@ function emptyState(): PosStateSnapshot {
     customerLedger: [],
     loyaltyProgram: null,
     loyaltyTransactions: [],
+    giftCards: [],
+    giftCardTransactions: [],
     suppliers: [],
     purchaseOrders: [],
     supplierInvoices: [],
@@ -1828,6 +1834,94 @@ export class PosRepository {
   }
 
   // ---------------------------------------------------------------------------
+  // M9.3: Gift Cards (Issuance, Balance Check, Redemption & GL 2200 Liability)
+  // ---------------------------------------------------------------------------
+
+  issueGiftCard(params: {
+    actorId: string;
+    code: string;
+    amount: MinorUnits;
+    paymentMethod: PaymentMethodType;
+    customerId?: string;
+    expiresAt?: string;
+  }): GiftCard {
+    return this.runInTransaction(() => {
+      const business = this.requireBusiness();
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'sales.create');
+      const code = assertNonEmpty(params.code, 'giftCard.code').toUpperCase();
+      if (this.state.giftCards.some((g) => g.code === code)) {
+        throw new Error(`Gift card code "${code}" already exists.`);
+      }
+      assertSafePositiveInt(params.amount, 'giftCard.amount');
+      if (params.customerId && !this.state.customers.some((c) => c.id === params.customerId)) {
+        throw new Error(`Customer not found: ${params.customerId}`);
+      }
+
+      const ts = nowIso();
+      const card: GiftCard = {
+        id: generateUuid(),
+        businessId: business.id,
+        code,
+        initialAmount: params.amount,
+        balance: params.amount,
+        currency: business.currency,
+        customerId: params.customerId,
+        expiresAt: params.expiresAt?.slice(0, 10),
+        status: 'active',
+        issuedBy: actor.id,
+        issuedAt: ts,
+      };
+      this.state.giftCards.push(card);
+      this.state.giftCardTransactions.push({
+        id: generateUuid(),
+        giftCardId: card.id,
+        type: 'issue',
+        amountDelta: params.amount,
+        referenceType: 'gift_card_issue',
+        referenceId: card.id,
+        createdBy: actor.id,
+        createdAt: ts,
+      });
+
+      // Deferred revenue: DR Cash/Bank, CR 2200 Gift Card Liability
+      const debitAccount = params.paymentMethod === 'cash' ? '1000' : '1020';
+      this.postJournal({
+        sourceType: 'gift_card_issue',
+        sourceId: card.id,
+        description: `Issued gift card ${code}`,
+        createdBy: actor.id,
+        lines: [
+          { accountCode: debitAccount, debit: params.amount, credit: minor(0), currency: business.currency },
+          { accountCode: '2200', debit: minor(0), credit: params.amount, currency: business.currency },
+        ],
+      });
+
+      this.recordAuditAndSync(actor.id, 'gift_card.issued', 'gift_card', card.id, {
+        code,
+        amount: params.amount,
+      });
+      return clone(card);
+    });
+  }
+
+  getGiftCard(code: string): GiftCard | null {
+    const clean = code.trim().toUpperCase();
+    const card = this.state.giftCards.find((g) => g.code === clean);
+    return card ? clone(card) : null;
+  }
+
+  listGiftCards(): GiftCard[] {
+    return clone(this.state.giftCards);
+  }
+
+  getGiftCardHistory(code: string): GiftCardTransaction[] {
+    const card = this.getGiftCard(code);
+    if (!card) throw new Error(`Gift card not found: ${code}`);
+    return clone(this.state.giftCardTransactions.filter((t) => t.giftCardId === card.id));
+  }
+
+  // ---------------------------------------------------------------------------
   // M8.2: Purchase Orders Lifecycle
   // ---------------------------------------------------------------------------
 
@@ -2280,6 +2374,46 @@ export class PosRepository {
           creditInThisSale = addMoney(creditInThisSale, p.amount);
           finalState = 'PENDING';
           pendingPaymentTotal = addMoney(pendingPaymentTotal, p.amount);
+        } else if (p.method === 'gift_card') {
+          const code = p.reference?.trim().toUpperCase();
+          if (!code) {
+            throw new Error('Gift card code must be provided in payment reference.');
+          }
+          const card = this.state.giftCards.find((g) => g.code === code);
+          if (!card) {
+            throw new Error(`Gift card "${code}" not found.`);
+          }
+          if (card.status !== 'active') {
+            throw new Error(`Gift card "${code}" is not active (status: ${card.status}).`);
+          }
+          const today = (input.asOfIso ?? ts).slice(0, 10);
+          if (card.expiresAt && card.expiresAt < today) {
+            card.status = 'expired';
+            throw new Error(`Gift card "${code}" expired on ${card.expiresAt}.`);
+          }
+          if (p.amount > card.balance) {
+            throw new Error(
+              `Insufficient gift card balance on "${code}" (available: ${card.balance}, requested: ${p.amount}).`
+            );
+          }
+          card.balance = subMoney(card.balance, p.amount);
+          if (card.balance === 0) card.status = 'redeemed';
+          this.state.giftCardTransactions.push({
+            id: generateUuid(),
+            giftCardId: card.id,
+            type: 'redeem',
+            amountDelta: minor(-p.amount),
+            referenceType: 'sale',
+            referenceId: saleId,
+            createdBy: cashier.id,
+            createdAt: ts,
+          });
+          finalState = transitionPaymentState(finalState, 'VERIFIED', {
+            method: 'gift_card',
+            verifiedByProvider: true,
+            source: 'cashier_cash',
+          });
+          paidVerifiedTotal = addMoney(paidVerifiedTotal, p.amount);
         } else if (p.method === 'external_terminal' && p.offlineTerminalApproval) {
           // Offline terminal approvals are explicitly tracked as pending final settlement
           finalState = 'PENDING';
@@ -2411,9 +2545,11 @@ export class PosRepository {
             ? '1000'
             : sp.method === 'customer_credit'
               ? '1100'
-              : sp.state === 'VERIFIED'
-                ? '1020'
-                : '1030'; // Clearing — Digital Payments Pending
+              : sp.method === 'gift_card'
+                ? '2200'
+                : sp.state === 'VERIFIED'
+                  ? '1020'
+                  : '1030'; // Clearing — Digital Payments Pending
         journalLines.push({
           accountCode,
           debit: sp.amount,
