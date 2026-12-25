@@ -1387,6 +1387,142 @@ describe('M7.6 — Accounts Payable (Supplier Invoices, Payments & Aging)', () =
   });
 });
 
+describe('M7.7 — Bank Accounts & Bank Reconciliation', () => {
+  it('masks account numbers in audit logs, enforces exact GL 1020 matching, detects discrepancies, and finalizes balanced reconciliation', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Matara Retail',
+      mode: 'retail',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Matara',
+      branchCode: 'MTR',
+      registerName: 'R1',
+      deviceName: 'Phone',
+      platform: 'android',
+    });
+
+    const bank = repo.createBankAccount({
+      actorId: setup.owner.id,
+      name: 'Main Operating Account',
+      bankName: 'Commercial Bank',
+      accountNumber: '123456789012',
+    });
+    assert.equal(bank.maskedAccountNumber, '****9012');
+    // Audit log must never contain full raw account number
+    const rawAuditDump = JSON.stringify(repo.getSnapshot().auditLogs);
+    assert.equal(rawAuditDump.includes('123456789012'), false);
+
+    // Post a bank deposit (settlement) and bank withdrawal (expense)
+    const prod = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'ITEM-1',
+      name: 'Item One',
+      costPrice: parseMoney('500.00'),
+      basePrice: parseMoney('1000.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: prod.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 10000,
+      unitCost: parseMoney('500.00'),
+    });
+    const sale = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      lines: [{ productId: prod.id, quantityScaled: 5000 }],
+      payments: [{ method: 'bank_transfer', amount: parseMoney('5000.00'), isVerified: false }],
+    });
+    repo.recordSettlement({
+      actorId: setup.owner.id,
+      providerId: 'combank',
+      settlementReference: 'SET-B1',
+      lines: [{ paymentTransactionId: sale.payments[0]!.paymentTransactionId, feeAmount: parseMoney('50.00') }],
+      settledAt: '2026-12-20T00:00:00Z',
+    });
+    repo.recordExpense({
+      actorId: setup.owner.id,
+      category: 'Rent',
+      description: 'Shop rent',
+      amount: parseMoney('1000.00'),
+      paymentMethod: 'bank_transfer',
+    });
+
+    const entries = repo.getSnapshot().journalEntries;
+    const settlementJe = entries.find((e) => e.sourceType === 'settlement')!;
+    const expenseJe = entries.find((e) => e.sourceType === 'expense')!;
+    const saleJe = entries.find((e) => e.sourceType === 'sale')!;
+
+    // Import statement transactions
+    const depTxn = repo.recordBankTransaction({
+      actorId: setup.owner.id,
+      bankAccountId: bank.id,
+      transactionDate: '2026-12-20',
+      amount: parseMoney('4950.00'), // net of LKR 50 fee
+      reference: 'STMT-001',
+      description: 'Settlement SET-B1',
+    });
+    // Duplicate rejected
+    assert.throws(() =>
+      repo.recordBankTransaction({
+        actorId: setup.owner.id,
+        bankAccountId: bank.id,
+        transactionDate: '2026-12-20',
+        amount: parseMoney('4950.00'),
+        reference: 'STMT-001',
+        description: 'Duplicate line',
+      })
+    );
+    const wdlTxn = repo.recordBankTransaction({
+      actorId: setup.owner.id,
+      bankAccountId: bank.id,
+      transactionDate: '2026-12-26',
+      amount: parseMoney('-1000.00'),
+      reference: 'STMT-002',
+      description: 'Shop rent payment',
+    });
+
+    // Reject matching wrong GL account (saleJe hits 1030, not 1020) or wrong amount
+    assert.throws(() =>
+      repo.matchBankTransaction({ actorId: setup.owner.id, bankTransactionId: depTxn.id, journalEntryId: saleJe.id })
+    );
+    assert.throws(() =>
+      repo.matchBankTransaction({ actorId: setup.owner.id, bankTransactionId: depTxn.id, journalEntryId: expenseJe.id })
+    );
+
+    // Match valid entries
+    repo.matchBankTransaction({ actorId: setup.owner.id, bankTransactionId: depTxn.id, journalEntryId: settlementJe.id });
+    // Before matching second line, reconciliation detects discrepancy
+    const disc = repo.completeBankReconciliation({
+      actorId: setup.owner.id,
+      bankAccountId: bank.id,
+      period: '2026-12',
+      statementClosingBalance: parseMoney('3950.00'),
+    });
+    assert.equal(disc.status, 'discrepancy');
+    assert.equal(disc.unreconciledCount, 1);
+
+    repo.matchBankTransaction({ actorId: setup.owner.id, bankTransactionId: wdlTxn.id, journalEntryId: expenseJe.id });
+    const balanced = repo.completeBankReconciliation({
+      actorId: setup.owner.id,
+      bankAccountId: bank.id,
+      period: '2026-12',
+      statementClosingBalance: parseMoney('3950.00'),
+    });
+    assert.equal(balanced.status, 'balanced');
+    assert.equal(balanced.varianceAmount, minor(0));
+    assert.equal(
+      repo.listBankTransactions(bank.id).every((t) => t.status === 'reconciled'),
+      true
+    );
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

@@ -151,7 +151,7 @@ flowchart LR
 - [x] **M7.4** Implement Expense recording (`recordExpense`) with automatic journal posting.
 - [x] **M7.5** Implement Accounts Receivable (cumulative credit-limit enforcement, `customerLedger`, partial/FIFO `recordCustomerPayment`, GL `1100` reconciliation, `getAccountsReceivableAging`).
 - [x] **M7.6** Implement Accounts Payable (GRN-linked & standalone `supplierInvoices`, due dates, FIFO/targeted `recordSupplierPayment`, GL `2000` reconciliation, `getAccountsPayableAging`).
-- [ ] **M7.7** Implement Bank Accounts & Bank Reconciliation workflow (import/manual bank txns, match/reconcile).
+- [x] **M7.7** Implement Bank Accounts & Bank Reconciliation workflow (`createBankAccount` masked audit hygiene, `recordBankTransaction` duplicate protection, exact GL `1020` `matchBankTransaction`, `completeBankReconciliation` variance/discrepancy detection).
 - [x] **M7.8** Implement Financial Statements engine: Trial Balance, Profit & Loss, and Balance Sheet (`computeTrialBalance`, `computeProfitAndLoss`, `computeBalanceSheet`). *(Cash Flow Statement pending.)*
 - [x] **M7.9** Implement Accounting Period Closing (`closeAccountingPeriod` blocking backdated posting).
 - [x] **M7.10** Automated accounting invariant tests passing (`totalDebits === totalCredits` and `Assets === Liabilities + Equity`).
@@ -232,7 +232,7 @@ flowchart LR
 | M4 | Offline POS Checkout Engine | Complete & Tested (Live camera & device render pending `npm install`) |
 | M5 | Printing & Peripheral Hardware Abstraction | Core Complete & Tested (Physical BT matrix `[!]`) |
 | M6 | Payment Orchestration & Provider Adapters | Core/Mocks Complete (Real acquirers `[!]`) |
-| M7 | Full Financial Accounting Engine | Core Complete & Tested (AR/AP/Bank recon pending) |
+| M7 | Full Financial Accounting Engine | Complete & Tested (Cash Flow Statement enhancement pending) |
 | M8 | Purchasing & Supplier Management | Started (Suppliers & GRN done & tested) |
 | M9 | CRM, Loyalty & Workforce | Pending (Basic customer/credit/loyalty in Repo) |
 | M10 | Industry-Specific Business Modes | Started (Mode engine done; vertical workflows pending) |

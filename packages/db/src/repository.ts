@@ -33,6 +33,9 @@ import {
 import type {
   Account,
   AuditLogEntry,
+  BankAccount,
+  BankReconciliation,
+  BankTransaction,
   BatchRecord,
   Branch,
   Business,
@@ -126,6 +129,9 @@ export interface PosStateSnapshot {
   suppliers: Supplier[];
   supplierInvoices: SupplierInvoice[];
   supplierPayments: SupplierPayment[];
+  bankAccounts: BankAccount[];
+  bankTransactions: BankTransaction[];
+  bankReconciliations: BankReconciliation[];
   accounts: Account[];
   journalEntries: JournalEntry[];
   journalSeq: number;
@@ -169,6 +175,9 @@ function emptyState(): PosStateSnapshot {
     suppliers: [],
     supplierInvoices: [],
     supplierPayments: [],
+    bankAccounts: [],
+    bankTransactions: [],
+    bankReconciliations: [],
     accounts: [],
     journalEntries: [],
     journalSeq: 0,
@@ -2914,6 +2923,203 @@ export class PosRepository {
     }
 
     return summaries;
+  }
+
+  // ---------------------------------------------------------------------------
+  // M7.7: Bank Accounts & Bank Reconciliation
+  // ---------------------------------------------------------------------------
+
+  createBankAccount(params: {
+    actorId: string;
+    name: string;
+    bankName: string;
+    accountNumber: string;
+    currency?: CurrencyCode;
+  }): BankAccount {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'finance.reconcile');
+    const business = this.requireBusiness();
+    const raw = assertNonEmpty(params.accountNumber, 'bankAccount.accountNumber').replace(/\s+/g, '');
+    const last4 = raw.length >= 4 ? raw.slice(-4) : raw;
+    const maskedAccountNumber = `****${last4}`;
+
+    const account: BankAccount = {
+      id: generateUuid(),
+      businessId: business.id,
+      name: assertNonEmpty(params.name, 'bankAccount.name'),
+      bankName: assertNonEmpty(params.bankName, 'bankAccount.bankName'),
+      maskedAccountNumber,
+      currency: params.currency ?? business.currency,
+      createdAt: nowIso(),
+    };
+    this.state.bankAccounts.push(account);
+    // Audit log strictly stores masked number only (never raw account number)
+    this.recordAuditAndSync(actor.id, 'bank_account.created', 'bank_account', account.id, {
+      name: account.name,
+      bankName: account.bankName,
+      maskedAccountNumber,
+    });
+    return clone(account);
+  }
+
+  listBankAccounts(): BankAccount[] {
+    return clone(this.state.bankAccounts);
+  }
+
+  recordBankTransaction(params: {
+    actorId: string;
+    bankAccountId: string;
+    transactionDate: string;
+    amount: MinorUnits;
+    description: string;
+    reference?: string;
+  }): BankTransaction {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'finance.reconcile');
+    const account = this.state.bankAccounts.find((b) => b.id === params.bankAccountId);
+    if (!account) throw new Error(`Bank account not found: ${params.bankAccountId}`);
+    if (!Number.isSafeInteger(params.amount) || params.amount === 0) {
+      throw new Error('Bank transaction amount must be a non-zero safe integer.');
+    }
+    const txDate = assertNonEmpty(params.transactionDate, 'bankTxn.transactionDate').slice(0, 10);
+    const reference = params.reference?.trim() || undefined;
+    if (
+      reference &&
+      this.state.bankTransactions.some(
+        (t) =>
+          t.bankAccountId === account.id &&
+          t.transactionDate === txDate &&
+          t.amount === params.amount &&
+          t.reference?.toLowerCase() === reference.toLowerCase()
+      )
+    ) {
+      throw new Error(`Duplicate bank statement transaction reference: ${reference}`);
+    }
+
+    const txn: BankTransaction = {
+      id: generateUuid(),
+      bankAccountId: account.id,
+      transactionDate: txDate,
+      amount: params.amount,
+      reference,
+      description: assertNonEmpty(params.description, 'bankTxn.description'),
+      status: 'unreconciled',
+      createdAt: nowIso(),
+    };
+    this.state.bankTransactions.push(txn);
+    return clone(txn);
+  }
+
+  listBankTransactions(bankAccountId: string): BankTransaction[] {
+    return clone(this.state.bankTransactions.filter((t) => t.bankAccountId === bankAccountId));
+  }
+
+  matchBankTransaction(params: {
+    actorId: string;
+    bankTransactionId: string;
+    journalEntryId: string;
+  }): BankTransaction {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'finance.reconcile');
+    const txn = this.state.bankTransactions.find((t) => t.id === params.bankTransactionId);
+    if (!txn) throw new Error(`Bank transaction not found: ${params.bankTransactionId}`);
+    if (txn.status === 'reconciled') {
+      throw new Error('Cannot re-match an already reconciled bank transaction.');
+    }
+    if (
+      this.state.bankTransactions.some(
+        (t) => t.id !== txn.id && t.matchedJournalEntryId === params.journalEntryId
+      )
+    ) {
+      throw new Error(`Journal entry ${params.journalEntryId} is already matched to another bank transaction.`);
+    }
+
+    const entry = this.state.journalEntries.find((e) => e.id === params.journalEntryId);
+    if (!entry) throw new Error(`Journal entry not found: ${params.journalEntryId}`);
+
+    let glBankNet = 0n;
+    let touchesBank = false;
+    for (const line of entry.lines) {
+      if (line.accountCode === '1020') {
+        touchesBank = true;
+        glBankNet += BigInt(line.debit) - BigInt(line.credit);
+      }
+    }
+    if (!touchesBank) {
+      throw new Error(`Journal entry ${entry.entryNo} does not affect GL 1020 (Bank Account).`);
+    }
+    if (Number(glBankNet) !== txn.amount) {
+      throw new Error(
+        `Bank transaction amount (${txn.amount}) does not match GL 1020 net amount (${Number(glBankNet)}) on ${entry.entryNo}.`
+      );
+    }
+
+    txn.matchedJournalEntryId = entry.id;
+    txn.status = 'matched';
+    return clone(txn);
+  }
+
+  completeBankReconciliation(params: {
+    actorId: string;
+    bankAccountId: string;
+    period: string;
+    statementClosingBalance: MinorUnits;
+  }): BankReconciliation {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'finance.reconcile');
+      const account = this.state.bankAccounts.find((b) => b.id === params.bankAccountId);
+      if (!account) throw new Error(`Bank account not found: ${params.bankAccountId}`);
+      if (!/^\d{4}-\d{2}$/.test(params.period)) {
+        throw new Error('Reconciliation period must be in YYYY-MM format.');
+      }
+
+      const periodTxns = this.state.bankTransactions.filter(
+        (t) => t.bankAccountId === account.id && t.transactionDate.slice(0, 7) <= params.period
+      );
+      const matchedTxns = periodTxns.filter(
+        (t) => t.status === 'matched' || t.status === 'reconciled'
+      );
+      const unreconciledCount = periodTxns.filter((t) => t.status === 'unreconciled').length;
+      const matchedBookBalance = sumMoney(matchedTxns.map((t) => t.amount));
+      const varianceAmount = subMoney(params.statementClosingBalance, matchedBookBalance);
+      const isBalanced = varianceAmount === 0 && unreconciledCount === 0;
+
+      if (isBalanced) {
+        for (const t of matchedTxns) {
+          t.status = 'reconciled';
+        }
+      }
+
+      const rec: BankReconciliation = {
+        id: generateUuid(),
+        bankAccountId: account.id,
+        period: params.period,
+        statementClosingBalance: params.statementClosingBalance,
+        matchedBookBalance,
+        varianceAmount,
+        unreconciledCount,
+        status: isBalanced ? 'balanced' : 'discrepancy',
+        reconciledBy: actor.id,
+        reconciledAt: nowIso(),
+      };
+      this.state.bankReconciliations.push(rec);
+      this.recordAuditAndSync(actor.id, 'bank.reconciled', 'bank_reconciliation', rec.id, {
+        bankAccountId: account.id,
+        period: params.period,
+        status: rec.status,
+        varianceAmount,
+      });
+      return clone(rec);
+    });
+  }
+
+  listBankReconciliations(bankAccountId?: string): BankReconciliation[] {
+    return clone(
+      this.state.bankReconciliations.filter(
+        (r) => !bankAccountId || r.bankAccountId === bankAccountId
+      )
+    );
   }
 
   // ---------------------------------------------------------------------------

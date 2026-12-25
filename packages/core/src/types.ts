@@ -585,6 +585,45 @@ export interface SupplierPayment {
   createdBy: string;
 }
 
+export interface BankAccount {
+  id: string;
+  businessId: string;
+  name: string;
+  bankName: string;
+  maskedAccountNumber: string; // e.g. "****1234"
+  currency: CurrencyCode;
+  createdAt: string;
+}
+
+export type BankTransactionStatus = 'unreconciled' | 'matched' | 'reconciled';
+
+export interface BankTransaction {
+  id: string;
+  bankAccountId: string;
+  transactionDate: string; // YYYY-MM-DD
+  amount: MinorUnits; // positive = deposit (DR 1020), negative = withdrawal (CR 1020)
+  reference?: string;
+  description: string;
+  status: BankTransactionStatus;
+  matchedJournalEntryId?: string;
+  createdAt: string;
+}
+
+export type BankReconciliationStatus = 'balanced' | 'discrepancy';
+
+export interface BankReconciliation {
+  id: string;
+  bankAccountId: string;
+  period: string; // YYYY-MM
+  statementClosingBalance: MinorUnits;
+  matchedBookBalance: MinorUnits;
+  varianceAmount: MinorUnits;
+  unreconciledCount: number;
+  status: BankReconciliationStatus;
+  reconciledBy: string;
+  reconciledAt: string;
+}
+
 export interface SettlementLine {
   id: string;
   settlementId: string;
