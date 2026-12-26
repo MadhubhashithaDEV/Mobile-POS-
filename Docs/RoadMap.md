@@ -190,7 +190,7 @@ flowchart LR
 - [x] **M10.1** Implement Business Mode Configuration Engine (`packages/core/src/business-modes.ts`) covering all 8 Sri Lankan business types.
 - [x] **M10.2** **Restaurant & Café Mode:** Dining areas, tables, reservations, table transfers, order courses, modifiers/add-ons, Kitchen Order Tickets (KOT) + kitchen/bar routing, KDS transitions, split by guest, dine-in/takeaway/delivery, recipe costing & automatic `recipe_consumption` deduction.
 - [x] **M10.3** **Supermarket Mode:** Weighed goods & EAN-13 variable-weight/PLU barcode parsing (`packages/core/src/ean13.ts` + `resolveScannedBarcode` supporting weight/price prefixes & check-digit validation).
-- [ ] **M10.4** **Pharmacy Mode:** Mandatory batch/expiry selection, near-expiry warnings, recall traceability lookup.
+- [x] **M10.4** **Pharmacy Mode:** Mandatory expiry dates in pharmacy mode, explicit batch selection option, near-expiry warnings, batch quarantine (`quarantineBatch`), and recall dossier (`getBatchRecallReport`).
 - [ ] **M10.5** **Wholesale Mode:** Carton/case bulk pricing, tiered price lists, credit-term invoices.
 - [ ] **M10.6** **Service Business Mode:** Non-stock service items, duration/staff assignment, basic booking/work order flow.
 - [ ] **M10.7** Mode-specific end-to-end tests verifying each business mode workflow.

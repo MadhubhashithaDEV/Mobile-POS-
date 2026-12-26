@@ -2788,6 +2788,129 @@ describe('M10.3 — Supermarket Mode: EAN-13 Variable-Weight & PLU Barcode Parsi
   });
 });
 
+describe('M10.4 — Pharmacy Mode: Mandatory Expiry, Quarantine & Recall Dossier', () => {
+  it('blocks missing expiry in pharmacy mode, blocks quarantined & implicit batch dispensing, and builds accurate recall report', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'HealthPlus Pharmacy',
+      mode: 'pharmacy',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Pharmacist',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'HP',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const syrup = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'SYR-100',
+      name: 'Cough Syrup 100ml',
+      costPrice: parseMoney('200.00'),
+      basePrice: parseMoney('350.00'),
+      trackingType: 'batch_expiry',
+    });
+
+    // Missing expiryDate rejected in pharmacy mode
+    assert.throws(
+      () =>
+        repo.receiveOpeningStock({
+          actorId: setup.owner.id,
+          productId: syrup.id,
+          warehouseId: setup.warehouse.id,
+          quantityScaled: 5000,
+          unitCost: parseMoney('200.00'),
+          batchNo: 'RX-NOEXP',
+        }),
+      /expiry date is mandatory/i
+    );
+
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: syrup.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 5000,
+      unitCost: parseMoney('200.00'),
+      batchNo: 'RX-BAD',
+      expiryDate: '2027-06-01',
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: syrup.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 5000,
+      unitCost: parseMoney('200.00'),
+      batchNo: 'RX-GOOD',
+      expiryDate: '2028-01-01',
+    });
+
+    // Explicit batch selection enforced when flag is true
+    assert.throws(
+      () =>
+        repo.completeSale({
+          cashierId: setup.owner.id,
+          registerId: setup.register.id,
+          warehouseId: setup.warehouse.id,
+          requireExplicitBatchOnSale: true,
+          lines: [{ productId: syrup.id, quantityScaled: 1000 }],
+          payments: [{ method: 'cash', amount: parseMoney('350.00'), isVerified: true }],
+        }),
+      /explicit batch selection/i
+    );
+
+    // Dispense 2 from RX-BAD before recall notice
+    repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      requireExplicitBatchOnSale: true,
+      lines: [{ productId: syrup.id, quantityScaled: 2000, batchNo: 'RX-BAD' }],
+      payments: [{ method: 'cash', amount: parseMoney('700.00'), isVerified: true }],
+    });
+
+    // Quarantine RX-BAD -> blocks both explicit sale and FEFO
+    repo.quarantineBatch({
+      actorId: setup.owner.id,
+      productId: syrup.id,
+      warehouseId: setup.warehouse.id,
+      batchNo: 'RX-BAD',
+      reason: 'Manufacturer recall #44',
+    });
+    assert.throws(
+      () =>
+        repo.completeSale({
+          cashierId: setup.owner.id,
+          registerId: setup.register.id,
+          warehouseId: setup.warehouse.id,
+          lines: [{ productId: syrup.id, quantityScaled: 1000, batchNo: 'RX-BAD' }],
+          payments: [{ method: 'cash', amount: parseMoney('350.00'), isVerified: true }],
+        }),
+      /quarantined/i
+    );
+
+    // FEFO skips RX-BAD and picks RX-GOOD
+    const goodSale = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      lines: [{ productId: syrup.id, quantityScaled: 1000 }],
+      payments: [{ method: 'cash', amount: parseMoney('350.00'), isVerified: true }],
+    });
+    assert.equal(goodSale.items[0]!.batchAllocations![0]!.batchNo, 'RX-GOOD');
+
+    // Recall report shows 3 remaining quarantined units on shelf & 2 sold units affected
+    const report = repo.getBatchRecallReport('RX-BAD');
+    assert.equal(report.remainingBatches[0]!.quantityScaled, 3000);
+    assert.equal(report.remainingBatches[0]!.quarantined, true);
+    assert.equal(report.totalAffectedQtyScaled, 2000);
+    assert.equal(report.affectedSales.length, 1);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

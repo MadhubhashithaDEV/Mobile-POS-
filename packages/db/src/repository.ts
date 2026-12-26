@@ -311,6 +311,7 @@ export interface CompleteSaleInput {
   cartDiscountValue?: number;
   couponCode?: string;
   salesRepId?: string;
+  requireExplicitBatchOnSale?: boolean;
   /** Internal fault-injection hook solely for testing atomic rollback. */
   __simulateFailureBeforeCommit?: boolean;
 }
@@ -2090,8 +2091,15 @@ export class PosRepository {
     quantityScaled: number;
     preferredBatchNo?: string;
     asOfDate: string;
+    requireExplicitBatch?: boolean;
   }): { batchNo: string; quantityScaled: number }[] {
     if (params.product.trackingType !== 'batch_expiry') return [];
+
+    if (params.requireExplicitBatch && !params.preferredBatchNo) {
+      throw new Error(
+        `Explicit batch selection is required to dispense "${params.product.name}".`
+      );
+    }
 
     const available = this.state.batches.filter(
       (b) =>
@@ -2106,6 +2114,11 @@ export class PosRepository {
       if (!target) {
         throw new Error(`Batch "${targetNo}" has no stock in warehouse for "${params.product.name}".`);
       }
+      if (target.quarantined) {
+        throw new Error(
+          `Cannot sell quarantined batch "${targetNo}" (${target.quarantineReason ?? 'recalled'}).`
+        );
+      }
       if (target.expiryDate && target.expiryDate < params.asOfDate) {
         throw new Error(`Cannot sell expired batch "${targetNo}" (expired ${target.expiryDate}).`);
       }
@@ -2116,9 +2129,9 @@ export class PosRepository {
       return [{ batchNo: target.batchNo, quantityScaled: params.quantityScaled }];
     }
 
-    // FEFO (First-Expired, First-Out) skipping expired batches
+    // FEFO (First-Expired, First-Out) skipping expired and quarantined batches
     const nonExpired = available
-      .filter((b) => !b.expiryDate || b.expiryDate >= params.asOfDate)
+      .filter((b) => !b.quarantined && (!b.expiryDate || b.expiryDate >= params.asOfDate))
       .sort((a, b) => (a.expiryDate ?? '9999-12-31').localeCompare(b.expiryDate ?? '9999-12-31'));
 
     let remaining = params.quantityScaled;
@@ -2133,10 +2146,64 @@ export class PosRepository {
 
     if (remaining > 0) {
       throw new Error(
-        `Insufficient non-expired batch stock for "${params.product.name}".`
+        `Insufficient non-expired, non-quarantined batch stock for "${params.product.name}".`
       );
     }
     return allocations;
+  }
+
+  quarantineBatch(params: {
+    actorId: string;
+    productId: string;
+    warehouseId: string;
+    batchNo: string;
+    reason: string;
+  }): BatchRecord {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'inventory.adjust');
+    const cleanBatch = assertNonEmpty(params.batchNo, 'batchNo').toUpperCase();
+    const reason = assertNonEmpty(params.reason, 'quarantine.reason');
+    const batch = this.state.batches.find(
+      (b) =>
+        b.productId === params.productId &&
+        b.warehouseId === params.warehouseId &&
+        b.batchNo === cleanBatch
+    );
+    if (!batch) {
+      throw new Error(`Batch "${cleanBatch}" not found.`);
+    }
+    batch.quarantined = true;
+    batch.quarantineReason = reason;
+    this.recordAuditAndSync(actor.id, 'batch.quarantined', 'batch', batch.id, {
+      batchNo: cleanBatch,
+      productId: params.productId,
+      reason,
+    });
+    return clone(batch);
+  }
+
+  getBatchRecallReport(batchNo: string): {
+    batchNo: string;
+    remainingBatches: BatchRecord[];
+    affectedSales: Sale[];
+    totalAffectedQtyScaled: number;
+  } {
+    const cleanBatch = batchNo.trim().toUpperCase();
+    const remainingBatches = clone(
+      this.state.batches.filter((b) => b.batchNo === cleanBatch && b.quantityScaled > 0)
+    );
+    const affectedSales = this.traceBatchSales(cleanBatch);
+    const totalAffectedQtyScaled = affectedSales
+      .flatMap((s) => s.items)
+      .flatMap((i) => i.batchAllocations ?? [])
+      .filter((a) => a.batchNo === cleanBatch)
+      .reduce((acc, a) => acc + a.quantityScaled, 0);
+    return {
+      batchNo: cleanBatch,
+      remainingBatches,
+      affectedSales,
+      totalAffectedQtyScaled,
+    };
   }
 
   getBatches(productId?: string, warehouseId?: string): BatchRecord[] {
@@ -2210,6 +2277,11 @@ export class PosRepository {
       if (product.trackingType === 'batch_expiry') {
         if (!params.batchNo) {
           throw new Error(`Batch number is required for batch-tracked product "${product.name}".`);
+        }
+        if (business.mode === 'pharmacy' && !params.expiryDate) {
+          throw new Error(
+            `Expiry date is mandatory in pharmacy mode for batch-tracked product "${product.name}".`
+          );
         }
         this.upsertBatchStock({
           productId: product.id,
@@ -3377,6 +3449,11 @@ export class PosRepository {
           if (!line.batchNo) {
             throw new Error(`Batch number is required for batch-tracked product "${product.name}".`);
           }
+          if (business.mode === 'pharmacy' && !line.expiryDate) {
+            throw new Error(
+              `Expiry date is mandatory in pharmacy mode for batch-tracked product "${product.name}".`
+            );
+          }
           this.upsertBatchStock({
             productId: product.id,
             warehouseId: params.warehouseId,
@@ -3767,6 +3844,7 @@ export class PosRepository {
           quantityScaled: computed.quantityScaled,
           preferredBatchNo: lineInput.batchNo,
           asOfDate: saleAsOfDate,
+          requireExplicitBatch: input.requireExplicitBatchOnSale,
         });
 
         let soldSerials: string[] | undefined;

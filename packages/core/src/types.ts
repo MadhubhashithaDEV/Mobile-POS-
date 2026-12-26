@@ -319,6 +319,8 @@ export interface BatchRecord {
   expiryDate?: string; // ISO date YYYY-MM-DD
   quantityScaled: number;
   unitCost: MinorUnits;
+  quarantined?: boolean;
+  quarantineReason?: string;
   createdAt: string;
 }
 
