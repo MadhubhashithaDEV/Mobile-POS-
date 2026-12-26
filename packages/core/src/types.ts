@@ -820,6 +820,24 @@ export interface Settlement {
   recordedBy: string;
 }
 
+export type ApprovalRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface ApprovalRequest {
+  id: string;
+  businessId: string;
+  requestedBy: string;
+  approvedBy?: string;
+  permissionKey: PermissionKey;
+  reason: string;
+  entityType?: string;
+  entityId?: string;
+  decisionNote?: string;
+  status: ApprovalRequestStatus;
+  createdAt: string;
+  decidedAt?: string;
+  consumedAt?: string;
+}
+
 export interface AuditLogEntry {
   id: string;
   businessId: string;

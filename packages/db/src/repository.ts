@@ -32,6 +32,8 @@ import {
 } from '../../core/src/security';
 import type {
   Account,
+  ApprovalRequest,
+  ApprovalRequestStatus,
   AuditLogEntry,
   BankAccount,
   BankReconciliation,
@@ -168,6 +170,7 @@ export interface PosStateSnapshot {
   activeCart: CartLineInput[];
   cashSessions: CashSession[];
   expenses: Expense[];
+  approvalRequests: ApprovalRequest[];
   auditLogs: AuditLogEntry[];
   syncEvents: SyncEvent[];
   syncSeq: number;
@@ -224,6 +227,7 @@ function emptyState(): PosStateSnapshot {
     activeCart: [],
     cashSessions: [],
     expenses: [],
+    approvalRequests: [],
     auditLogs: [],
     syncEvents: [],
     syncSeq: 0,
@@ -563,6 +567,306 @@ export class PosRepository {
     user.status = 'active';
     user.lockedUntil = undefined;
     return user;
+  }
+
+  // ---------------------------------------------------------------------------
+  // M9.6: Manager Approval Flow & Sale Void
+  // ---------------------------------------------------------------------------
+
+  createApprovalRequest(params: {
+    requesterId: string;
+    permissionKey: PermissionKey;
+    reason: string;
+    entityType?: string;
+    entityId?: string;
+  }): ApprovalRequest {
+    const business = this.requireBusiness();
+    const requester = this.requireUser(params.requesterId);
+    const reason = assertNonEmpty(params.reason, 'approval.reason');
+    const req: ApprovalRequest = {
+      id: generateUuid(),
+      businessId: business.id,
+      requestedBy: requester.id,
+      permissionKey: params.permissionKey,
+      reason,
+      entityType: params.entityType,
+      entityId: params.entityId,
+      status: 'pending',
+      createdAt: nowIso(),
+    };
+    this.state.approvalRequests.push(req);
+    this.recordAuditAndSync(requester.id, 'approval.requested', 'approval_request', req.id, {
+      permissionKey: req.permissionKey,
+      entityType: req.entityType,
+      entityId: req.entityId,
+      reason,
+    });
+    return clone(req);
+  }
+
+  decideApprovalRequest(params: {
+    approverId: string;
+    approverPin: string;
+    requestId: string;
+    decision: 'approved' | 'rejected';
+    note?: string;
+  }): ApprovalRequest {
+    const approver = this.requireUser(params.approverId);
+    const req = this.state.approvalRequests.find((r) => r.id === params.requestId);
+    if (!req) throw new Error(`Approval request not found: ${params.requestId}`);
+    if (req.status !== 'pending') {
+      throw new Error(`Approval request ${req.id} is already ${req.status}.`);
+    }
+    if (approver.status === 'inactive') {
+      throw new Error('Approver account is inactive.');
+    }
+    if (isUserLockedOut(approver)) {
+      throw new Error('Approver account is temporarily locked.');
+    }
+    assertPermission(approver, req.permissionKey);
+
+    if (!verifyPin(params.approverPin, approver.pinHash, approver.pinSalt)) {
+      approver.failedPinAttempts += 1;
+      if (approver.failedPinAttempts >= MAX_FAILED_PIN_ATTEMPTS) {
+        approver.status = 'locked';
+        approver.lockedUntil = new Date(Date.now() + LOCKOUT_DURATION_MS).toISOString();
+      }
+      throw new Error('Manager approval failed: invalid PIN');
+    }
+
+    approver.failedPinAttempts = 0;
+    approver.lockedUntil = undefined;
+    req.status = params.decision;
+    req.approvedBy = approver.id;
+    req.decisionNote = params.note?.trim() || undefined;
+    req.decidedAt = nowIso();
+    // Strictly never log approver PIN
+    this.recordAuditAndSync(approver.id, `approval.${params.decision}`, 'approval_request', req.id, {
+      permissionKey: req.permissionKey,
+      requestedBy: req.requestedBy,
+      decision: params.decision,
+    });
+    return clone(req);
+  }
+
+  listApprovalRequests(status?: ApprovalRequestStatus): ApprovalRequest[] {
+    return clone(
+      this.state.approvalRequests.filter((r) => !status || r.status === status)
+    );
+  }
+
+  private authorizeActionWithApproval(
+    actor: User,
+    permissionKey: PermissionKey,
+    approvalId?: string
+  ): void {
+    if (approvalId) {
+      const req = this.state.approvalRequests.find((r) => r.id === approvalId);
+      if (!req) throw new Error(`Approval request not found: ${approvalId}`);
+      if (req.status !== 'approved') {
+        throw new Error(`Approval request ${approvalId} is not approved (status: ${req.status}).`);
+      }
+      if (req.permissionKey !== permissionKey) {
+        throw new Error(
+          `Approval request ${approvalId} grants "${req.permissionKey}", not "${permissionKey}".`
+        );
+      }
+      if (req.consumedAt) {
+        throw new Error(`Approval request ${approvalId} has already been used.`);
+      }
+      req.consumedAt = nowIso();
+      return;
+    }
+    assertPermission(actor, permissionKey);
+  }
+
+  voidSale(params: {
+    actorId: string;
+    saleId: string;
+    reason: string;
+    approvalId?: string;
+  }): Sale {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(params.actorId);
+      this.authorizeActionWithApproval(actor, 'sales.void', params.approvalId);
+      const reason = assertNonEmpty(params.reason, 'void.reason');
+      const sale = this.state.sales.find((s) => s.id === params.saleId);
+      if (!sale) throw new Error(`Sale not found: ${params.saleId}`);
+      if (sale.status === 'voided') {
+        throw new Error(`Sale ${sale.receiptNo} is already voided.`);
+      }
+      if (sale.status === 'refunded' || this.state.saleReturns.some((r) => r.saleId === sale.id)) {
+        throw new Error(`Sale ${sale.receiptNo} already has returns/refunds and cannot be voided.`);
+      }
+      if (
+        sale.payments.some((p) => p.method === 'customer_credit' && (p.collectedAmount ?? 0) > 0)
+      ) {
+        throw new Error(`Sale ${sale.receiptNo} has collected AR payments and cannot be voided.`);
+      }
+
+      const ts = nowIso();
+
+      // 1. Reverse posted journal entries immutably
+      const saleJournals = this.state.journalEntries.filter(
+        (e) => e.sourceType === 'sale' && e.sourceId === sale.id && e.status === 'posted'
+      );
+      for (const je of saleJournals) {
+        this.postJournal({
+          sourceType: 'reversal',
+          sourceId: je.id,
+          description: `Void sale ${sale.receiptNo}: ${reason}`,
+          createdBy: actor.id,
+          reversesEntryId: je.id,
+          lines: buildReversalLines(je),
+        });
+        je.status = 'reversed';
+      }
+
+      // 2. Restore inventory, batches, and serial numbers
+      const defaultWh =
+        this.state.stockMovements.find(
+          (m) => m.referenceType === 'sale' && m.referenceId === sale.id
+        )?.warehouseId ?? this.state.warehouses[0]?.id;
+
+      if (defaultWh) {
+        for (const item of sale.items) {
+          this.applyStockMovement({
+            productId: item.productId,
+            warehouseId: defaultWh,
+            movementType: 'sale_return',
+            quantityDeltaScaled: item.quantityScaled,
+            unitCost: item.unitCost,
+            referenceType: 'sale_void',
+            referenceId: sale.id,
+            batchNo: item.batchAllocations?.[0]?.batchNo,
+            notes: `Void ${sale.receiptNo}: ${reason}`,
+            createdBy: actor.id,
+          });
+          if (item.batchAllocations) {
+            for (const alloc of item.batchAllocations) {
+              this.upsertBatchStock({
+                productId: item.productId,
+                warehouseId: defaultWh,
+                batchNo: alloc.batchNo,
+                quantityDeltaScaled: alloc.quantityScaled,
+                unitCost: item.unitCost,
+              });
+            }
+          }
+          if (item.serialNumbers) {
+            for (const sn of item.serialNumbers) {
+              const rec = this.state.serialNumbers.find((r) => r.serialNo === sn);
+              if (rec && rec.saleId === sale.id) {
+                rec.status = 'in_stock';
+                rec.saleId = undefined;
+                rec.updatedAt = ts;
+              }
+            }
+          }
+        }
+      }
+
+      // 3. Restore gift card balances redeemed on this sale
+      for (const sp of sale.payments) {
+        if (sp.method === 'gift_card' && sp.reference) {
+          const card = this.state.giftCards.find(
+            (g) => g.code === sp.reference!.trim().toUpperCase()
+          );
+          if (card) {
+            card.balance = addMoney(card.balance, sp.amount);
+            if (card.status === 'redeemed') card.status = 'active';
+            this.state.giftCardTransactions.push({
+              id: generateUuid(),
+              giftCardId: card.id,
+              type: 'refund',
+              amountDelta: sp.amount,
+              referenceType: 'sale_void',
+              referenceId: sale.id,
+              createdBy: actor.id,
+              createdAt: ts,
+            });
+          }
+        }
+      }
+
+      // 4. Reverse customer AR ledger debit if credit sale
+      const creditDebit = sale.payments
+        .filter((p) => p.method === 'customer_credit')
+        .reduce((acc, p) => acc + p.amount, 0);
+      if (creditDebit > 0 && sale.customerId) {
+        this.state.customerLedger.push({
+          id: generateUuid(),
+          customerId: sale.customerId,
+          sourceType: 'refund_credit',
+          sourceId: sale.id,
+          debit: minor(0),
+          credit: minor(creditDebit),
+          reference: sale.receiptNo,
+          memo: `Void credit sale ${sale.receiptNo}: ${reason}`,
+          createdBy: actor.id,
+          createdAt: ts,
+        });
+      }
+
+      // 5. Reverse loyalty points earned on this sale
+      if (sale.customerId) {
+        const earned = this.state.loyaltyTransactions
+          .filter(
+            (t) =>
+              t.customerId === sale.customerId &&
+              t.type === 'earn' &&
+              t.referenceType === 'sale' &&
+              t.referenceId === sale.id
+          )
+          .reduce((acc, t) => acc + t.pointsDelta, 0);
+        if (earned > 0) {
+          const customer = this.state.customers.find((c) => c.id === sale.customerId);
+          const deduct = customer ? Math.min(earned, Math.max(0, customer.loyaltyPoints)) : 0;
+          if (customer && deduct > 0) {
+            customer.loyaltyPoints -= deduct;
+            this.state.loyaltyTransactions.push({
+              id: generateUuid(),
+              customerId: customer.id,
+              type: 'refund_reversal',
+              pointsDelta: -deduct,
+              monetaryValue: sale.grandTotal,
+              referenceType: 'sale_void',
+              referenceId: sale.id,
+              memo: `Void ${sale.receiptNo}`,
+              createdBy: actor.id,
+              createdAt: ts,
+            });
+          }
+        }
+      }
+
+      // 6. Adjust open cash session if cash was received
+      const openSession = this.state.cashSessions.find(
+        (s) => s.registerId === sale.registerId && s.status === 'open'
+      );
+      if (openSession) {
+        const cashReceived = sumMoney(
+          sale.payments.filter((p) => p.method === 'cash').map((p) => p.amount)
+        );
+        if (cashReceived > 0) {
+          openSession.expectedClosingAmount = subMoney(
+            openSession.expectedClosingAmount,
+            cashReceived
+          );
+        }
+      }
+
+      sale.status = 'voided';
+      sale.pendingPaymentTotal = minor(0);
+      sale.balanceDue = minor(0);
+
+      this.recordAuditAndSync(actor.id, 'sale.voided', 'sale', sale.id, {
+        receiptNo: sale.receiptNo,
+        reason,
+        approvalId: params.approvalId,
+      });
+      return clone(sale);
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -1297,10 +1601,11 @@ export class PosRepository {
     quantityDeltaScaled: number;
     reason: string;
     unitCostOverride?: MinorUnits;
+    approvalId?: string;
   }): StockMovement {
     return this.runInTransaction(() => {
       const actor = this.requireUser(params.actorId);
-      assertPermission(actor, 'inventory.adjust');
+      this.authorizeActionWithApproval(actor, 'inventory.adjust', params.approvalId);
       const business = this.requireBusiness();
       const warehouse = this.state.warehouses.find((w) => w.id === params.warehouseId);
       if (!warehouse) throw new Error(`Warehouse not found: ${params.warehouseId}`);
@@ -2980,11 +3285,12 @@ export class PosRepository {
     reason: string;
     refundMethod: PaymentMethodType;
     items: readonly ReturnLineInput[];
+    approvalId?: string;
   }): SaleReturn {
     return this.runInTransaction(() => {
       const business = this.requireBusiness();
       const actor = this.requireUser(params.actorId);
-      assertPermission(actor, 'sales.refund');
+      this.authorizeActionWithApproval(actor, 'sales.refund', params.approvalId);
       const sale = this.state.sales.find((s) => s.id === params.saleId);
       if (!sale) throw new Error(`Sale not found: ${params.saleId}`);
 
@@ -4401,9 +4707,9 @@ export class PosRepository {
     });
   }
 
-  closeAccountingPeriod(actorId: string, yearMonth: string): void {
+  closeAccountingPeriod(actorId: string, yearMonth: string, approvalId?: string): void {
     const actor = this.requireUser(actorId);
-    assertPermission(actor, 'finance.reconcile');
+    this.authorizeActionWithApproval(actor, 'finance.reconcile', approvalId);
     if (!/^\d{4}-\d{2}$/.test(yearMonth)) {
       throw new Error('Period must be in YYYY-MM format.');
     }

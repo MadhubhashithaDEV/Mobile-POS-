@@ -2281,6 +2281,159 @@ describe('M9.5 — Employee Management, Custom Permissions & PIN Reset/Unlock', 
   });
 });
 
+describe('M9.6 — Manager Approval Flow & Sale Void', () => {
+  it('enforces manager PIN approvals, one-time consumption, zero PIN leakage, wrong-perm denial, and clean sale void reversal', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Colombo Mini Mart',
+      mode: 'retail',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '9999',
+      branchName: 'Main',
+      branchCode: 'CM',
+      registerName: 'R1',
+      deviceName: 'Phone',
+      platform: 'android',
+    });
+
+    const cashier = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Ruwan',
+      username: 'ruwan',
+      pin: '1111',
+      role: 'cashier',
+    });
+    const manager = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Sitha',
+      username: 'sitha',
+      pin: '5555',
+      role: 'manager',
+    });
+
+    const item = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'SOAP-1',
+      name: 'Herbal Soap',
+      costPrice: parseMoney('100.00'),
+      basePrice: parseMoney('250.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: item.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 10000,
+      unitCost: parseMoney('100.00'),
+    });
+
+    const session = repo.openCashSession(cashier.id, setup.register.id, parseMoney('2000.00'));
+    const sale = repo.completeSale({
+      cashierId: cashier.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      lines: [{ productId: item.id, quantityScaled: 2000 }],
+      payments: [{ method: 'cash', amount: parseMoney('500.00'), isVerified: true }],
+    });
+    assert.equal(repo.getStockBalance(item.id, setup.warehouse.id), 8000);
+
+    // Cashier cannot void directly without approval
+    assert.throws(() =>
+      repo.voidSale({ actorId: cashier.id, saleId: sale.id, reason: 'Wrong item rung up' })
+    );
+
+    // Create pending approval request for sales.void
+    const req = repo.createApprovalRequest({
+      requesterId: cashier.id,
+      permissionKey: 'sales.void',
+      reason: 'Customer cancelled at counter',
+      entityType: 'sale',
+      entityId: sale.id,
+    });
+    assert.equal(req.status, 'pending');
+
+    // Another cashier cannot approve; invalid manager PIN fails
+    assert.throws(() =>
+      repo.decideApprovalRequest({
+        approverId: cashier.id,
+        approverPin: '1111',
+        requestId: req.id,
+        decision: 'approved',
+      })
+    );
+    assert.throws(() =>
+      repo.decideApprovalRequest({
+        approverId: manager.id,
+        approverPin: '0000',
+        requestId: req.id,
+        decision: 'approved',
+      })
+    );
+
+    // Manager approves with valid PIN (no raw PIN in audit log)
+    const approved = repo.decideApprovalRequest({
+      approverId: manager.id,
+      approverPin: '5555',
+      requestId: req.id,
+      decision: 'approved',
+      note: 'Verified with customer',
+    });
+    assert.equal(approved.status, 'approved');
+    assert.equal(JSON.stringify(repo.getSnapshot().auditLogs).includes('5555'), false);
+
+    // Wrong permission approval rejected (sales.void approval cannot authorize inventory.adjust)
+    assert.throws(() =>
+      repo.adjustStock({
+        actorId: cashier.id,
+        productId: item.id,
+        warehouseId: setup.warehouse.id,
+        quantityDeltaScaled: -1000,
+        reason: 'Sneaky adjust',
+        approvalId: req.id,
+      })
+    );
+
+    // Valid void using one-time approval succeeds, restores stock, ledger, and cash session
+    const voided = repo.voidSale({
+      actorId: cashier.id,
+      saleId: sale.id,
+      reason: 'Customer cancelled at counter',
+      approvalId: req.id,
+    });
+    assert.equal(voided.status, 'voided');
+    assert.equal(repo.getStockBalance(item.id, setup.warehouse.id), 10000);
+    assert.equal(repo.getProfitAndLoss().revenue, minor(0));
+    assert.equal(repo.getProfitAndLoss().cogs, minor(0));
+    assert.equal(repo.getTrialBalance().isBalanced, true);
+    assert.equal(repo.getBalanceSheet().isBalanced, true);
+
+    const openSess = repo.getSnapshot().cashSessions.find((s) => s.id === session.id)!;
+    assert.equal(openSess.expectedClosingAmount, parseMoney('2000.00'));
+
+    // Replay of consumed approval must fail
+    const sale2 = repo.completeSale({
+      cashierId: cashier.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      lines: [{ productId: item.id, quantityScaled: 1000 }],
+      payments: [{ method: 'cash', amount: parseMoney('250.00'), isVerified: true }],
+    });
+    assert.throws(
+      () =>
+        repo.voidSale({
+          actorId: cashier.id,
+          saleId: sale2.id,
+          reason: 'Replay attempt',
+          approvalId: req.id,
+        }),
+      /already been used/i
+    );
+    assert.equal(repo.listApprovalRequests('approved').length, 1);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [
