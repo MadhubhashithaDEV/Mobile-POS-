@@ -7,4 +7,5 @@ export * from './pricing';
 export * from './price-resolution';
 export * from './payment-state-machine';
 export * from './business-modes';
+export * from './ean13';
 export * from './logger';

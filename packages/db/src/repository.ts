@@ -10,6 +10,10 @@
  */
 
 import {
+  parseVariableWeightEan13,
+  type VariableWeightConfig,
+} from '../../core/src/ean13';
+import {
   addMoney,
   computeWeightedAverageCost,
   minor,
@@ -1741,6 +1745,56 @@ export class PosRepository {
   findProductByBarcode(barcode: string): Product | null {
     const trimmed = barcode.trim();
     return this.state.products.find((p) => p.barcodes.includes(trimmed)) ?? null;
+  }
+
+  /** M10.3: Resolves exact barcode OR variable-weight / price-embedded EAN-13 PLU scale label. */
+  resolveScannedBarcode(
+    barcode: string,
+    config?: VariableWeightConfig
+  ): {
+    product: Product;
+    quantityScaled: number;
+    unitPriceOverride?: MinorUnits;
+    matchType: 'exact' | 'plu_weight' | 'plu_price';
+    pluCode?: string;
+  } | null {
+    const exact = this.findProductByBarcode(barcode);
+    if (exact) {
+      return { product: exact, quantityScaled: 1000, matchType: 'exact' };
+    }
+    const parsed = parseVariableWeightEan13(barcode, config);
+    if (!parsed) return null;
+
+    const strippedPlu = parsed.pluCode.replace(/^0+/, '') || '0';
+    const product = this.state.products.find((p) => {
+      const skuUpper = p.sku.toUpperCase();
+      return (
+        skuUpper === `PLU-${parsed.pluCode}` ||
+        skuUpper === `PLU-${strippedPlu}` ||
+        skuUpper === parsed.pluCode ||
+        skuUpper === strippedPlu ||
+        p.barcodes.includes(parsed.pluCode) ||
+        p.barcodes.includes(strippedPlu)
+      );
+    });
+    if (!product) return null;
+
+    if (parsed.kind === 'weight') {
+      return {
+        product,
+        quantityScaled: parsed.quantityScaled,
+        matchType: 'plu_weight',
+        pluCode: parsed.pluCode,
+      };
+    }
+
+    return {
+      product,
+      quantityScaled: 1000,
+      unitPriceOverride: parsed.embeddedPriceMinor,
+      matchType: 'plu_price',
+      pluCode: parsed.pluCode,
+    };
   }
 
   // ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import {
   Logger,
   addMoney,
+  buildVariableEan13,
   calculateCartPricing,
   computeWeightedAverageCost,
   extractInclusiveTax,
@@ -12,11 +13,13 @@ import {
   generateUuid,
   hashPin,
   isModuleEnabled,
+  isValidEan13CheckDigit,
   isValidUuid,
   minor,
   mulQuantity,
   parseMoney,
   parseQuantity,
+  parseVariableWeightEan13,
   percentOf,
   sha256Hex,
   transitionPaymentState,
@@ -2683,6 +2686,105 @@ describe('M10.2 — Restaurant & Café Mode (Tables, KOT/KDS, Modifiers, Split &
     assert.equal(pnl.grossProfit, parseMoney('3600.00'));
     assert.equal(repo.getTrialBalance().isBalanced, true);
     assert.equal(repo.getBalanceSheet().isBalanced, true);
+  });
+});
+
+describe('M10.3 — Supermarket Mode: EAN-13 Variable-Weight & PLU Barcode Parsing', () => {
+  it('validates check digits, parses weight/price labels, rejects corrupted labels, and deducts exact scaled stock on checkout', () => {
+    const weightBarcode = buildVariableEan13('20', '00421', 1250); // PLU 00421, 1.250 kg
+    const priceBarcode = buildVariableEan13('26', '00550', 45000); // PLU 00550, LKR 450.00
+    assert.equal(isValidEan13CheckDigit(weightBarcode), true);
+    assert.equal(isValidEan13CheckDigit(`${weightBarcode.slice(0, 12)}9`), false);
+    assert.equal(parseVariableWeightEan13('4791234567890'), null);
+
+    const parsedW = parseVariableWeightEan13(weightBarcode);
+    assert.equal(parsedW?.kind, 'weight');
+    if (parsedW?.kind === 'weight') {
+      assert.equal(parsedW.pluCode, '00421');
+      assert.equal(parsedW.quantityScaled, 1250);
+    }
+
+    const parsedP = parseVariableWeightEan13(priceBarcode);
+    assert.equal(parsedP?.kind, 'price');
+    if (parsedP?.kind === 'price') {
+      assert.equal(parsedP.embeddedPriceMinor, parseMoney('450.00'));
+    }
+
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Lanka Fresh Super',
+      mode: 'supermarket',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'LF',
+      registerName: 'R1',
+      deviceName: 'ScannerPOS',
+      platform: 'android',
+    });
+
+    const carrot = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'PLU-421',
+      name: 'Nuwara Eliya Carrots (kg)',
+      costPrice: parseMoney('300.00'),
+      basePrice: parseMoney('400.00'),
+      trackingType: 'weighted',
+    });
+    const tuna = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'PLU-00550',
+      name: 'Tuna Fillet Pack',
+      costPrice: parseMoney('300.00'),
+      basePrice: parseMoney('1000.00'),
+      trackingType: 'weighted',
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: carrot.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 10000,
+      unitCost: parseMoney('300.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: tuna.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 5000,
+      unitCost: parseMoney('300.00'),
+    });
+
+    const resW = repo.resolveScannedBarcode(weightBarcode)!;
+    assert.equal(resW.matchType, 'plu_weight');
+    assert.equal(resW.product.id, carrot.id);
+    assert.equal(resW.quantityScaled, 1250);
+
+    const resP = repo.resolveScannedBarcode(priceBarcode)!;
+    assert.equal(resP.matchType, 'plu_price');
+    assert.equal(resP.product.id, tuna.id);
+    assert.equal(resP.unitPriceOverride, parseMoney('450.00'));
+
+    // Checkout: 1.250 kg * LKR 400 = LKR 500.00 + LKR 450.00 = LKR 950.00
+    const sale = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      lines: [
+        { productId: resW.product.id, quantityScaled: resW.quantityScaled },
+        {
+          productId: resP.product.id,
+          quantityScaled: resP.quantityScaled,
+          unitPriceOverride: resP.unitPriceOverride,
+        },
+      ],
+      payments: [{ method: 'cash', amount: parseMoney('950.00'), isVerified: true }],
+    });
+    assert.equal(sale.grandTotal, parseMoney('950.00'));
+    assert.equal(repo.getStockBalance(carrot.id, setup.warehouse.id), 8750);
+    assert.equal(repo.getTrialBalance().isBalanced, true);
   });
 });
 
