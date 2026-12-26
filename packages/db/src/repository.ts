@@ -52,6 +52,7 @@ import type {
   CartLineInput,
   CashSession,
   Category,
+  CommercialInvoice,
   AgingBucketSummary,
   Coupon,
   CouponEvaluationResult,
@@ -87,6 +88,7 @@ import type {
   ProductPrice,
   ProductRecipe,
   ProductTrackingType,
+  ProductUnitBinding,
   Promotion,
   PromotionRedemption,
   PurchaseOrder,
@@ -153,6 +155,8 @@ export interface PosStateSnapshot {
   units: Unit[];
   taxRules: TaxRule[];
   products: Product[];
+  productUnitBindings: ProductUnitBinding[];
+  commercialInvoices: CommercialInvoice[];
   priceLists: PriceList[];
   productPrices: ProductPrice[];
   warehouses: Warehouse[];
@@ -219,6 +223,8 @@ function emptyState(): PosStateSnapshot {
     units: [],
     taxRules: [],
     products: [],
+    productUnitBindings: [],
+    commercialInvoices: [],
     priceLists: [],
     productPrices: [],
     warehouses: [],
@@ -607,6 +613,106 @@ export class PosRepository {
     user.status = 'active';
     user.lockedUntil = undefined;
     return user;
+  }
+
+  // ---------------------------------------------------------------------------
+  // M10.5: Wholesale Mode (Carton/Case Unit Conversion & Commercial Invoices)
+  // ---------------------------------------------------------------------------
+
+  bindProductUnit(params: {
+    actorId: string;
+    productId: string;
+    unitId: string;
+    conversionFactorScaled: number;
+    unitPriceOverride?: MinorUnits;
+  }): ProductUnitBinding {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'inventory.manage');
+    const product = this.state.products.find((p) => p.id === params.productId);
+    if (!product) throw new Error(`Product not found: ${params.productId}`);
+    const unit = this.state.units.find((u) => u.id === params.unitId);
+    if (!unit) throw new Error(`Unit not found: ${params.unitId}`);
+    assertSafePositiveInt(params.conversionFactorScaled, 'conversionFactorScaled');
+    if (params.unitPriceOverride !== undefined) {
+      assertSafeNonNegativeInt(params.unitPriceOverride, 'unitPriceOverride');
+    }
+
+    const existingIdx = this.state.productUnitBindings.findIndex(
+      (b) => b.productId === product.id && b.unitId === unit.id
+    );
+    const binding: ProductUnitBinding = {
+      id: existingIdx >= 0 ? this.state.productUnitBindings[existingIdx]!.id : generateUuid(),
+      productId: product.id,
+      unitId: unit.id,
+      conversionFactorScaled: params.conversionFactorScaled,
+      unitPriceOverride: params.unitPriceOverride,
+    };
+    if (existingIdx >= 0) this.state.productUnitBindings[existingIdx] = binding;
+    else this.state.productUnitBindings.push(binding);
+    return clone(binding);
+  }
+
+  convertToBaseQuantity(quantityScaled: number, conversionFactorScaled: number): number {
+    assertSafePositiveInt(quantityScaled, 'quantityScaled');
+    assertSafePositiveInt(conversionFactorScaled, 'conversionFactorScaled');
+    return Number((BigInt(quantityScaled) * BigInt(conversionFactorScaled) + 500n) / 1000n);
+  }
+
+  issueCommercialInvoice(params: {
+    actorId: string;
+    saleId: string;
+    dueDays?: number;
+  }): CommercialInvoice {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'sales.create');
+    const business = this.requireBusiness();
+    const sale = this.state.sales.find((s) => s.id === params.saleId);
+    if (!sale) throw new Error(`Sale not found: ${params.saleId}`);
+    const existing = this.state.commercialInvoices.find((i) => i.saleId === sale.id);
+    if (existing) return clone(existing);
+
+    const customer = sale.customerId
+      ? this.state.customers.find((c) => c.id === sale.customerId)
+      : undefined;
+    const paymentTermsDays = params.dueDays ?? customer?.paymentTermsDays ?? 30;
+    assertSafeNonNegativeInt(paymentTermsDays, 'invoice.dueDays');
+
+    const issuedAt = sale.createdAt.slice(0, 10);
+    const dueDate = new Date(
+      new Date(`${issuedAt}T00:00:00Z`).getTime() + paymentTermsDays * 86400000
+    )
+      .toISOString()
+      .slice(0, 10);
+
+    const invoice: CommercialInvoice = {
+      id: generateUuid(),
+      businessId: business.id,
+      saleId: sale.id,
+      invoiceNo: formatDocumentNumber('INV', this.state.commercialInvoices.length + 1, issuedAt),
+      customerId: customer?.id,
+      customerName: customer?.name,
+      currency: sale.currency,
+      subtotal: sale.subtotal,
+      discountTotal: sale.discountTotal,
+      taxTotal: sale.taxTotal,
+      grandTotal: sale.grandTotal,
+      balanceDue: sale.balanceDue,
+      paymentTermsDays,
+      issuedAt,
+      dueDate,
+      createdBy: actor.id,
+    };
+    this.state.commercialInvoices.push(invoice);
+    this.recordAuditAndSync(actor.id, 'invoice.issued', 'commercial_invoice', invoice.id, {
+      invoiceNo: invoice.invoiceNo,
+      saleId: sale.id,
+      dueDate,
+    });
+    return clone(invoice);
+  }
+
+  listCommercialInvoices(): CommercialInvoice[] {
+    return clone(this.state.commercialInvoices);
   }
 
   // ---------------------------------------------------------------------------
@@ -3615,7 +3721,8 @@ export class PosRepository {
       const register = this.state.registers.find((r) => r.id === input.registerId);
       if (!register) throw new Error(`Register not found: ${input.registerId}`);
 
-      // Build pricing inputs capturing price & tax snapshots
+      // Build pricing inputs capturing price, unit conversion & tax snapshots
+      const baseQtyByLine: number[] = [];
       const pricingInputs = input.lines.map((line) => {
         assertSafePositiveInt(line.quantityScaled, 'quantityScaled');
         const product = this.state.products.find((p) => p.id === line.productId);
@@ -3623,18 +3730,44 @@ export class PosRepository {
         const taxRule = product.taxId
           ? this.state.taxRules.find((t) => t.id === product.taxId && t.isActive)
           : undefined;
+
+        let baseQtyScaled = line.quantityScaled;
+        let pricingQtyScaled = line.quantityScaled;
+        let effectiveOverride = line.unitPriceOverride;
+
+        if (line.unitId) {
+          const binding = this.state.productUnitBindings.find(
+            (b) => b.productId === product.id && b.unitId === line.unitId
+          );
+          const unit = this.state.units.find((u) => u.id === line.unitId);
+          const factor = binding?.conversionFactorScaled ?? unit?.conversionFactorScaled;
+          if (!factor) {
+            throw new Error(`Unit not found for product "${product.name}": ${line.unitId}`);
+          }
+          baseQtyScaled = this.convertToBaseQuantity(line.quantityScaled, factor);
+          if (effectiveOverride === undefined && binding?.unitPriceOverride !== undefined) {
+            // Fixed carton/case price
+            effectiveOverride = binding.unitPriceOverride;
+            pricingQtyScaled = line.quantityScaled;
+          } else {
+            // Resolve base-unit or tiered wholesale price against converted base quantity
+            pricingQtyScaled = baseQtyScaled;
+          }
+        }
+        baseQtyByLine.push(baseQtyScaled);
+
         const resolvedPrice = resolveUnitPrice({
           product,
-          quantityScaled: line.quantityScaled,
+          quantityScaled: pricingQtyScaled,
           priceLists: this.state.priceLists,
           productPrices: this.state.productPrices,
           priceListId: input.priceListId,
-          unitPriceOverride: line.unitPriceOverride,
+          unitPriceOverride: effectiveOverride,
           asOfIso: input.asOfIso,
         });
         return {
           productId: product.id,
-          quantityScaled: line.quantityScaled,
+          quantityScaled: pricingQtyScaled,
           unitPrice: resolvedPrice.unitPrice,
           discountType: line.discountType,
           discountValue: line.discountValue,
@@ -3834,6 +3967,7 @@ export class PosRepository {
       const saleAsOfDate = (input.asOfIso ?? ts).slice(0, 10);
       const saleItems: SaleItem[] = pricing.lines.map((computed, lineIdx) => {
         const lineInput = input.lines[lineIdx]!;
+        const baseQtyScaled = baseQtyByLine[lineIdx] ?? computed.quantityScaled;
         const product = this.state.products.find((p) => p.id === computed.productId)!;
         const bal = this.getOrCreateBalance(product.id, input.warehouseId);
         const unitCost = bal.avgUnitCost;
@@ -3841,7 +3975,7 @@ export class PosRepository {
         const batchAllocations = this.allocateBatchesForSale({
           product,
           warehouseId: input.warehouseId,
-          quantityScaled: computed.quantityScaled,
+          quantityScaled: baseQtyScaled,
           preferredBatchNo: lineInput.batchNo,
           asOfDate: saleAsOfDate,
           requireExplicitBatch: input.requireExplicitBatchOnSale,
@@ -3849,10 +3983,10 @@ export class PosRepository {
 
         let soldSerials: string[] | undefined;
         if (product.trackingType === 'serial') {
-          if (computed.quantityScaled % 1000 !== 0) {
+          if (baseQtyScaled % 1000 !== 0) {
             throw new Error(`Serial-tracked product "${product.name}" requires whole-unit quantities.`);
           }
-          const needed = computed.quantityScaled / 1000;
+          const needed = baseQtyScaled / 1000;
           const provided = (lineInput.serialNumbers ?? []).map((s) => s.trim()).filter(Boolean);
           if (provided.length !== needed) {
             throw new Error(
@@ -3877,7 +4011,7 @@ export class PosRepository {
           productId: product.id,
           warehouseId: input.warehouseId,
           movementType: 'sale_issue',
-          quantityDeltaScaled: -computed.quantityScaled,
+          quantityDeltaScaled: -baseQtyScaled,
           unitCost,
           referenceType: 'sale',
           referenceId: saleId,
@@ -3887,7 +4021,7 @@ export class PosRepository {
 
         if (product.trackingType !== 'service' && unitCost > 0) {
           const lineCogs = minor(
-            Number((BigInt(unitCost) * BigInt(computed.quantityScaled) + 500n) / 1000n)
+            Number((BigInt(unitCost) * BigInt(baseQtyScaled) + 500n) / 1000n)
           );
           totalCogs = addMoney(totalCogs, lineCogs);
         }
@@ -3898,7 +4032,7 @@ export class PosRepository {
           productId: product.id,
           skuSnapshot: product.sku,
           nameSnapshot: product.name,
-          quantityScaled: computed.quantityScaled,
+          quantityScaled: baseQtyScaled,
           unitPrice: computed.unitPrice,
           unitCost,
           lineSubtotal: computed.lineSubtotal,

@@ -2911,6 +2911,95 @@ describe('M10.4 — Pharmacy Mode: Mandatory Expiry, Quarantine & Recall Dossier
   });
 });
 
+describe('M10.5 — Wholesale Mode: Carton/Case Unit Conversion & Commercial Invoices', () => {
+  it('converts cases to base units for stock/COGS/tiers and issues credit-term invoices with accurate due dates', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Pettah Wholesale Hub',
+      mode: 'wholesale',
+      language: 'en',
+      taxMode: 'none',
+      allowCreditSales: true,
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Pettah',
+      branchCode: 'PT',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const caseUnit = repo.createUnit('CASE', 'Case (24 PCS)', false, undefined, 24000);
+    const soap = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'SOAP-BAR',
+      name: 'Bathing Soap Bar',
+      costPrice: parseMoney('100.00'),
+      basePrice: parseMoney('150.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: soap.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 100000, // 100 base PCS
+      unitCost: parseMoney('100.00'),
+    });
+
+    // Wholesale tiered price: >= 24 PCS -> LKR 120.00 per PCS
+    const wsList = repo.createPriceList({ actorId: setup.owner.id, name: 'Wholesale', isDefault: true });
+    repo.setProductPrice({
+      actorId: setup.owner.id,
+      productId: soap.id,
+      priceListId: wsList.id,
+      amount: parseMoney('120.00'),
+      effectiveFrom: '2026-01-01T00:00:00Z',
+      minQtyScaled: 24000,
+    });
+    repo.bindProductUnit({
+      actorId: setup.owner.id,
+      productId: soap.id,
+      unitId: caseUnit.id,
+      conversionFactorScaled: 24000,
+    });
+
+    const customer = repo.createCustomer({
+      name: 'Gampaha Mart',
+      creditLimit: parseMoney('20000.00'),
+    });
+
+    // Sell 2 CASES (= 48 base PCS @ LKR 120.00 tier = LKR 5,760.00, COGS = LKR 4,800.00)
+    const sale = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      customerId: customer.id,
+      asOfIso: '2026-12-01T00:00:00Z',
+      lines: [{ productId: soap.id, quantityScaled: 2000, unitId: caseUnit.id }],
+      payments: [{ method: 'customer_credit', amount: parseMoney('5760.00'), isVerified: false }],
+    });
+    assert.equal(sale.grandTotal, parseMoney('5760.00'));
+    assert.equal(sale.items[0]!.quantityScaled, 48000);
+    assert.equal(repo.getStockBalance(soap.id, setup.warehouse.id), 52000); // 100 - 48 = 52
+
+    const inv = repo.issueCommercialInvoice({
+      actorId: setup.owner.id,
+      saleId: sale.id,
+      dueDays: 30,
+    });
+    assert.equal(inv.issuedAt, '2026-12-01');
+    assert.equal(inv.dueDate, '2026-12-31');
+    assert.equal(inv.balanceDue, parseMoney('5760.00'));
+    assert.equal(repo.listCommercialInvoices().length, 1);
+
+    const pnl = repo.getProfitAndLoss();
+    assert.equal(pnl.revenue, parseMoney('5760.00'));
+    assert.equal(pnl.cogs, parseMoney('4800.00'));
+    assert.equal(repo.getTrialBalance().isBalanced, true);
+    assert.equal(repo.getBalanceSheet().isBalanced, true);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

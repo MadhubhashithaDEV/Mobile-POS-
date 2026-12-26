@@ -179,6 +179,33 @@ export interface Unit {
   conversionFactorScaled: number; // relative to QTY_SCALE (1000 = 1.0)
 }
 
+export interface ProductUnitBinding {
+  id: string;
+  productId: string;
+  unitId: string;
+  conversionFactorScaled: number; // base units per 1.000 of this unit (24000 = 24 base units)
+  unitPriceOverride?: MinorUnits; // optional carton/case selling price
+}
+
+export interface CommercialInvoice {
+  id: string;
+  businessId: string;
+  saleId: string;
+  invoiceNo: string;
+  customerId?: string;
+  customerName?: string;
+  currency: CurrencyCode;
+  subtotal: MinorUnits;
+  discountTotal: MinorUnits;
+  taxTotal: MinorUnits;
+  grandTotal: MinorUnits;
+  balanceDue: MinorUnits;
+  paymentTermsDays: number;
+  issuedAt: string; // YYYY-MM-DD
+  dueDate: string; // YYYY-MM-DD
+  createdBy: string;
+}
+
 export interface TaxRule {
   id: string;
   businessId: string;
@@ -362,6 +389,7 @@ export interface Customer {
   groupId?: string;
   addresses?: CustomerAddress[];
   creditLimit: MinorUnits;
+  paymentTermsDays?: number;
   loyaltyPoints: number;
   createdAt: string;
 }
@@ -529,6 +557,7 @@ export interface JournalEntry {
 export interface CartLineInput {
   productId: string;
   quantityScaled: number;
+  unitId?: string;
   unitPriceOverride?: MinorUnits;
   discountType?: 'fixed' | 'bps';
   discountValue?: number;
