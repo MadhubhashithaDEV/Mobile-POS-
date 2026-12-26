@@ -3096,6 +3096,131 @@ describe('M10.6 — Service Business Mode: Work Orders, Staff Overlap & Commissi
   });
 });
 
+describe('M11.1 — Authoritative Analytics & Reporting Query Layer', () => {
+  it('excludes voided sales, nets refunds, filters by date range, enforces RBAC, and reconciles with GL 4000 / 2100 / 5000', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Colombo Analytics Mart',
+      mode: 'retail',
+      language: 'en',
+      taxMode: 'exclusive',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Fort Branch',
+      branchCode: 'FT',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+    const cashier = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Nimal',
+      username: 'nimal',
+      pin: '2222',
+      role: 'cashier',
+    });
+    const vat10 = repo.createTaxRule('VAT 10%', 'VAT10', 1000);
+    const prod = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'TEA-500',
+      name: 'Ceylon Tea 500g',
+      costPrice: parseMoney('600.00'),
+      basePrice: parseMoney('1000.00'),
+      taxId: vat10.id,
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: prod.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 50000,
+      unitCost: parseMoney('600.00'),
+    });
+
+    // Day 1 (2026-12-20): Sale 1 of 2 units = LKR 2,000 net + LKR 200 tax = LKR 2,200 (COGS 1,200)
+    repo.completeSale({
+      cashierId: cashier.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      asOfIso: '2026-12-20T10:00:00Z',
+      lines: [{ productId: prod.id, quantityScaled: 2000 }],
+      payments: [{ method: 'cash', amount: parseMoney('2200.00'), isVerified: true }],
+    });
+
+    // Day 2 (2026-12-25): Sale 2 of 3 units = LKR 3,000 net + LKR 300 tax = LKR 3,300 (COGS 1,800) via pending QR
+    const sale2 = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      asOfIso: '2026-12-25T11:00:00Z',
+      lines: [{ productId: prod.id, quantityScaled: 3000 }],
+      payments: [{ method: 'lankaqr', amount: parseMoney('3300.00'), isVerified: false }],
+    });
+
+    // Day 2 voided sale — MUST be completely excluded
+    const voided = repo.completeSale({
+      cashierId: cashier.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      asOfIso: '2026-12-25T12:00:00Z',
+      lines: [{ productId: prod.id, quantityScaled: 1000 }],
+      payments: [{ method: 'cash', amount: parseMoney('1100.00'), isVerified: true }],
+    });
+    repo.voidSale({ actorId: setup.owner.id, saleId: voided.id, reason: 'Mistake' });
+
+    // Refund 1 unit from sale2 (refunds LKR 1,100, restocks 1 unit -> COGS -600)
+    repo.processRefund({
+      actorId: setup.owner.id,
+      saleId: sale2.id,
+      warehouseId: setup.warehouse.id,
+      reason: 'Damaged tin',
+      refundMethod: 'cash',
+      items: [{ saleItemId: sale2.items[0]!.id, quantityScaled: 1000, restock: true }],
+    });
+
+    // Cashier lacks reports.view
+    assert.throws(() => repo.getSalesAnalytics(cashier.id));
+
+    const all = repo.getSalesAnalytics(setup.owner.id);
+    assert.equal(all.saleCount, 2); // voided excluded
+    assert.equal(all.grossSales, parseMoney('5000.00'));
+    assert.equal(all.taxTotal, parseMoney('500.00'));
+    assert.equal(all.refundsTotal, parseMoney('1100.00'));
+    assert.equal(all.netSales, parseMoney('3900.00')); // 5000 - 1100
+    assert.equal(all.cogsTotal, parseMoney('2400.00')); // 1200 + 1800 - 600
+    assert.equal(all.grossProfit, parseMoney('1500.00'));
+
+    // Reconcile headline netSales against every breakdown dimension
+    const daySum = all.byDay.reduce((a, r) => a + r.netSales, 0);
+    const cashierSum = all.byCashier.reduce((a, r) => a + r.netSales, 0);
+    const branchSum = all.byBranch.reduce((a, r) => a + r.netSales, 0);
+    assert.equal(daySum, all.netSales);
+    assert.equal(cashierSum, all.netSales);
+    assert.equal(branchSum, all.netSales);
+
+    // Payment method verified vs pending split
+    const qrRow = all.byPaymentMethod.find((m) => m.method === 'lankaqr')!;
+    assert.equal(qrRow.verifiedAmount, minor(0));
+    assert.equal(qrRow.pendingAmount, parseMoney('3300.00'));
+
+    // Date-filtered report (only Dec 20)
+    const dec20 = repo.getSalesAnalytics(setup.owner.id, {
+      fromDate: '2026-12-20',
+      toDate: '2026-12-20',
+    });
+    assert.equal(dec20.saleCount, 1);
+    assert.equal(dec20.netSales, parseMoney('2000.00'));
+    assert.equal(dec20.taxSummary[0]!.rateBps, 1000);
+    assert.equal(dec20.taxSummary[0]!.taxAmount, parseMoney('200.00'));
+
+    // Full report revenue & COGS reconcile exactly with General Ledger P&L
+    const pnl = repo.getProfitAndLoss();
+    assert.equal(all.netSales, pnl.revenue);
+    assert.equal(all.cogsTotal, pnl.cogs);
+    assert.equal(all.grossProfit, pnl.grossProfit);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

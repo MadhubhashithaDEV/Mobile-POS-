@@ -143,6 +143,11 @@ import {
   type TrialBalanceReport,
 } from './accounting';
 import { createBackupEnvelope, verifyAndExtractBackup, type BackupCryptoAdapter, type BackupEnvelope } from './backup';
+import {
+  buildSalesAnalyticsReport,
+  type SalesAnalyticsReport,
+  type SalesReportFilter,
+} from './reports';
 import { MIGRATIONS } from './schema';
 
 export interface PosStateSnapshot {
@@ -5822,6 +5827,12 @@ export class PosRepository {
 
   getBalanceSheet(): BalanceSheetReport {
     return computeBalanceSheet(this.getTrialBalance());
+  }
+
+  getSalesAnalytics(actorId: string, filter?: SalesReportFilter): SalesAnalyticsReport {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'reports.view');
+    return buildSalesAnalyticsReport(this.state, filter);
   }
 
   // ---------------------------------------------------------------------------
