@@ -180,7 +180,7 @@ flowchart LR
 - [x] **M9.4** Implement Promotions & Coupons engine (`createPromotion`, `createCoupon`, `evaluateCoupon`, date/min-subtotal/redemption-cap guards, atomic redemption tracking inside `completeSale`).
 - [x] **M9.5** Implement Employee management, custom Roles & Permissions matrix UI, and PIN reset/lockout management (`employees.tsx` + `updateUserRoleAndPermissions`, `resetUserPin`, `unlockUser`, `setUserStatus`, last-admin guard, zero PIN leakage). *(Device render requires `npm install` online.)*
 - [x] **M9.6** Implement Manager Approval flow & sale void (`createApprovalRequest`, `decideApprovalRequest`, one-time `approvalId` consumption, `voidSale` with immutable journal/stock/batch/serial/gift-card/AR/loyalty reversal, wired into `voidSale`, `processRefund`, `adjustStock`, `closeAccountingPeriod`).
-- [ ] **M9.7** Implement Shifts, Attendance records, and Employee Commissions.
+- [x] **M9.7** Implement Shifts, Attendance records, and Employee Commissions (`startShift`, `endShift`, `clockIn`, `clockOut`, `setUserCommissionRate`, `getEmployeeCommissionSummary`, automatic net-of-tax accrual & refund/void reversal).
 
 ---
 
@@ -234,7 +234,7 @@ flowchart LR
 | M6 | Payment Orchestration & Provider Adapters | Core/Mocks Complete (Real acquirers `[!]`) |
 | M7 | Full Financial Accounting Engine | Complete & Tested (Cash Flow Statement enhancement pending) |
 | M8 | Purchasing & Supplier Management | Complete & Tested (Device render pending `npm install`) |
-| M9 | CRM, Loyalty & Workforce | Pending (Basic customer/credit/loyalty in Repo) |
+| M9 | CRM, Loyalty & Workforce | Complete & Tested (Device render pending `npm install`) |
 | M10 | Industry-Specific Business Modes | Started (Mode engine done; vertical workflows pending) |
 | M11 | Reporting, Exports & Advanced Offline Ops | Pending |
 | M12 | Production Hardening, Sync Readiness & Release | Pending (`[!]` hardware/security/store gates) |

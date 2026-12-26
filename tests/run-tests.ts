@@ -2434,6 +2434,97 @@ describe('M9.6 — Manager Approval Flow & Sale Void', () => {
   });
 });
 
+describe('M9.7 — Shifts, Attendance Records & Employee Commissions', () => {
+  it('blocks overlapping shifts/clock-ins, computes worked minutes, accrues net-of-tax commissions, and reverses on refund/void', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Colombo Salon & Retail',
+      mode: 'service',
+      language: 'en',
+      taxMode: 'exclusive',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'CS',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'ios',
+    });
+    const staff = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Dilini',
+      username: 'dilini',
+      pin: '2222',
+      role: 'cashier',
+    });
+    const tax = repo.createTaxRule('VAT 10%', 'VAT10', 1000);
+    const prod = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'SVC-1',
+      name: 'Hair Styling Package',
+      costPrice: minor(0),
+      basePrice: parseMoney('5000.00'),
+      taxId: tax.id,
+      trackingType: 'service',
+    });
+
+    // Shift lifecycle & overlap guard
+    const sh = repo.startShift(staff.id, 'Morning shift', '2026-12-26T08:00:00Z');
+    assert.throws(() => repo.startShift(staff.id));
+    assert.throws(() => repo.endShift(sh.id, '2026-12-26T07:00:00Z'));
+    const endedShift = repo.endShift(sh.id, '2026-12-26T16:00:00Z');
+    assert.ok(endedShift.endedAt);
+
+    // Attendance clock-in / clock-out & worked minutes (8h 30m = 510 min)
+    repo.clockIn(staff.id, '2026-12-26T08:00:00Z');
+    assert.throws(() => repo.clockIn(staff.id));
+    const attOut = repo.clockOut(staff.id, '2026-12-26T16:30:00Z');
+    assert.equal(attOut.workedMinutes, 510);
+    assert.throws(() => repo.clockOut(staff.id));
+
+    // Cashier cannot configure commission rate
+    assert.throws(() => repo.setUserCommissionRate(staff.id, staff.id, 500));
+    repo.setUserCommissionRate(setup.owner.id, staff.id, 500); // 5%
+
+    // Sale: net LKR 5,000 + LKR 500 tax = LKR 5,500 -> commission is 5% of LKR 5,000 = LKR 250!
+    const sale1 = repo.completeSale({
+      cashierId: staff.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      lines: [{ productId: prod.id, quantityScaled: 1000 }],
+      payments: [{ method: 'cash', amount: parseMoney('5500.00'), isVerified: true }],
+    });
+    assert.equal(repo.getEmployeeCommissionSummary(staff.id).netCommission, parseMoney('250.00'));
+
+    // Second sale voided reverses its commission completely
+    const sale2 = repo.completeSale({
+      cashierId: staff.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      lines: [{ productId: prod.id, quantityScaled: 1000 }],
+      payments: [{ method: 'cash', amount: parseMoney('5500.00'), isVerified: true }],
+    });
+    assert.equal(repo.getEmployeeCommissionSummary(staff.id).netCommission, parseMoney('500.00'));
+    repo.voidSale({ actorId: setup.owner.id, saleId: sale2.id, reason: 'Duplicate ring-up' });
+    assert.equal(repo.getEmployeeCommissionSummary(staff.id).netCommission, parseMoney('250.00'));
+
+    // Full refund on sale1 reverses remaining commission to 0
+    repo.processRefund({
+      actorId: setup.owner.id,
+      saleId: sale1.id,
+      warehouseId: setup.warehouse.id,
+      reason: 'Service cancelled',
+      refundMethod: 'cash',
+      items: [{ saleItemId: sale1.items[0]!.id, quantityScaled: 1000, restock: false }],
+    });
+    const finalSummary = repo.getEmployeeCommissionSummary(staff.id);
+    assert.equal(finalSummary.totalEarned, parseMoney('500.00'));
+    assert.equal(finalSummary.totalReversed, parseMoney('500.00'));
+    assert.equal(finalSummary.netCommission, minor(0));
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

@@ -157,6 +157,7 @@ export interface User {
   status: 'active' | 'inactive' | 'locked';
   failedPinAttempts: number;
   lockedUntil?: string;
+  commissionRateBps?: BasisPoints;
   createdAt: string;
 }
 
@@ -836,6 +837,33 @@ export interface ApprovalRequest {
   createdAt: string;
   decidedAt?: string;
   consumedAt?: string;
+}
+
+export interface EmployeeShift {
+  id: string;
+  userId: string;
+  startedAt: string;
+  endedAt?: string;
+  notes?: string;
+}
+
+export interface AttendanceRecord {
+  id: string;
+  userId: string;
+  clockIn: string;
+  clockOut?: string;
+  workedMinutes?: number;
+}
+
+export interface EmployeeCommission {
+  id: string;
+  userId: string;
+  saleId: string;
+  type: 'earn' | 'reversal';
+  rateBps: BasisPoints;
+  baseAmount: MinorUnits;
+  amount: MinorUnits; // positive = earned, negative = reversed
+  createdAt: string;
 }
 
 export interface AuditLogEntry {

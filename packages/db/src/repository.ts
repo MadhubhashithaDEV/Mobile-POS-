@@ -13,6 +13,7 @@ import {
   addMoney,
   computeWeightedAverageCost,
   minor,
+  percentOf,
   subMoney,
   sumMoney,
   type CurrencyCode,
@@ -34,6 +35,7 @@ import type {
   Account,
   ApprovalRequest,
   ApprovalRequestStatus,
+  AttendanceRecord,
   AuditLogEntry,
   BankAccount,
   BankReconciliation,
@@ -55,6 +57,8 @@ import type {
   CustomerLedgerEntry,
   DefaultRoleName,
   DeviceRecord,
+  EmployeeCommission,
+  EmployeeShift,
   Expense,
   GiftCard,
   GiftCardTransaction,
@@ -170,6 +174,9 @@ export interface PosStateSnapshot {
   activeCart: CartLineInput[];
   cashSessions: CashSession[];
   expenses: Expense[];
+  employeeShifts: EmployeeShift[];
+  attendanceRecords: AttendanceRecord[];
+  employeeCommissions: EmployeeCommission[];
   approvalRequests: ApprovalRequest[];
   auditLogs: AuditLogEntry[];
   syncEvents: SyncEvent[];
@@ -227,6 +234,9 @@ function emptyState(): PosStateSnapshot {
     activeCart: [],
     cashSessions: [],
     expenses: [],
+    employeeShifts: [],
+    attendanceRecords: [],
+    employeeCommissions: [],
     approvalRequests: [],
     auditLogs: [],
     syncEvents: [],
@@ -272,6 +282,7 @@ export interface CompleteSaleInput {
   cartDiscountType?: 'fixed' | 'bps';
   cartDiscountValue?: number;
   couponCode?: string;
+  salesRepId?: string;
   /** Internal fault-injection hook solely for testing atomic rollback. */
   __simulateFailureBeforeCommit?: boolean;
 }
@@ -570,6 +581,144 @@ export class PosRepository {
   }
 
   // ---------------------------------------------------------------------------
+  // M9.7: Shifts, Attendance Records & Employee Commissions
+  // ---------------------------------------------------------------------------
+
+  startShift(userId: string, notes?: string, startedAt?: string): EmployeeShift {
+    const user = this.requireUser(userId);
+    if (this.state.employeeShifts.some((s) => s.userId === user.id && !s.endedAt)) {
+      throw new Error(`User "${user.name}" already has an active shift.`);
+    }
+    const shift: EmployeeShift = {
+      id: generateUuid(),
+      userId: user.id,
+      startedAt: startedAt ?? nowIso(),
+      notes: notes?.trim() || undefined,
+    };
+    this.state.employeeShifts.push(shift);
+    this.recordAuditAndSync(user.id, 'shift.started', 'employee_shift', shift.id, {
+      userId: user.id,
+    });
+    return clone(shift);
+  }
+
+  endShift(shiftId: string, endedAt?: string): EmployeeShift {
+    const shift = this.state.employeeShifts.find((s) => s.id === shiftId);
+    if (!shift) throw new Error(`Shift not found: ${shiftId}`);
+    if (shift.endedAt) throw new Error(`Shift ${shiftId} has already ended.`);
+    const endIso = endedAt ?? nowIso();
+    if (new Date(endIso).getTime() < new Date(shift.startedAt).getTime()) {
+      throw new Error('Shift end time cannot be earlier than start time.');
+    }
+    shift.endedAt = endIso;
+    this.recordAuditAndSync(shift.userId, 'shift.ended', 'employee_shift', shift.id, {
+      userId: shift.userId,
+    });
+    return clone(shift);
+  }
+
+  listShifts(userId?: string): EmployeeShift[] {
+    return clone(this.state.employeeShifts.filter((s) => !userId || s.userId === userId));
+  }
+
+  clockIn(userId: string, timestampIso?: string): AttendanceRecord {
+    const user = this.requireUser(userId);
+    if (this.state.attendanceRecords.some((a) => a.userId === user.id && !a.clockOut)) {
+      throw new Error(`User "${user.name}" is already clocked in.`);
+    }
+    const rec: AttendanceRecord = {
+      id: generateUuid(),
+      userId: user.id,
+      clockIn: timestampIso ?? nowIso(),
+    };
+    this.state.attendanceRecords.push(rec);
+    return clone(rec);
+  }
+
+  clockOut(userId: string, timestampIso?: string): AttendanceRecord {
+    const user = this.requireUser(userId);
+    const rec = this.state.attendanceRecords.find((a) => a.userId === user.id && !a.clockOut);
+    if (!rec) throw new Error(`User "${user.name}" is not currently clocked in.`);
+    const outIso = timestampIso ?? nowIso();
+    const diffMs = new Date(outIso).getTime() - new Date(rec.clockIn).getTime();
+    if (diffMs < 0) {
+      throw new Error('Clock-out time cannot be earlier than clock-in time.');
+    }
+    rec.clockOut = outIso;
+    rec.workedMinutes = Math.floor(diffMs / 60000);
+    return clone(rec);
+  }
+
+  listAttendance(userId?: string): AttendanceRecord[] {
+    return clone(this.state.attendanceRecords.filter((a) => !userId || a.userId === userId));
+  }
+
+  setUserCommissionRate(actorId: string, userId: string, rateBps: number): void {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'employees.manage');
+    const target = this.requireUser(userId);
+    assertSafeNonNegativeInt(rateBps, 'commissionRateBps');
+    if (rateBps > 5000) {
+      throw new RangeError('Commission rate cannot exceed 5000 bps (50%).');
+    }
+    target.commissionRateBps = rateBps;
+    this.recordAuditAndSync(actor.id, 'user.commission_rate_set', 'user', target.id, {
+      rateBps,
+    });
+  }
+
+  getEmployeeCommissionSummary(userId: string): {
+    userId: string;
+    totalEarned: MinorUnits;
+    totalReversed: MinorUnits;
+    netCommission: MinorUnits;
+    entries: EmployeeCommission[];
+  } {
+    const entries = this.state.employeeCommissions.filter((c) => c.userId === userId);
+    let earned = 0n;
+    let reversed = 0n;
+    for (const e of entries) {
+      if (e.amount >= 0) earned += BigInt(e.amount);
+      else reversed += BigInt(-e.amount);
+    }
+    return {
+      userId,
+      totalEarned: minor(Number(earned)),
+      totalReversed: minor(Number(reversed)),
+      netCommission: minor(Number(earned - reversed)),
+      entries: clone(entries),
+    };
+  }
+
+  private reverseSaleCommission(saleId: string, ratioNumerator: bigint, ratioDenominator: bigint): void {
+    const earned = this.state.employeeCommissions.filter(
+      (c) => c.saleId === saleId && c.type === 'earn'
+    );
+    if (earned.length === 0 || ratioDenominator <= 0n) return;
+    for (const entry of earned) {
+      const alreadyReversed = this.state.employeeCommissions
+        .filter((c) => c.saleId === saleId && c.userId === entry.userId && c.type === 'reversal')
+        .reduce((acc, c) => acc + Math.abs(c.amount), 0);
+      const targetReversed = Number(
+        (BigInt(entry.amount) * ratioNumerator) / ratioDenominator
+      );
+      const delta = Math.max(0, Math.min(entry.amount - alreadyReversed, targetReversed - alreadyReversed));
+      if (delta > 0) {
+        this.state.employeeCommissions.push({
+          id: generateUuid(),
+          userId: entry.userId,
+          saleId,
+          type: 'reversal',
+          rateBps: entry.rateBps,
+          baseAmount: entry.baseAmount,
+          amount: minor(-delta),
+          createdAt: nowIso(),
+        });
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // M9.6: Manager Approval Flow & Sale Void
   // ---------------------------------------------------------------------------
 
@@ -859,6 +1008,9 @@ export class PosRepository {
       sale.status = 'voided';
       sale.pendingPaymentTotal = minor(0);
       sale.balanceDue = minor(0);
+
+      // 7. Reverse any commission accrued on this sale
+      this.reverseSaleCommission(sale.id, 1n, 1n);
 
       this.recordAuditAndSync(actor.id, 'sale.voided', 'sale', sale.id, {
         receiptNo: sale.receiptNo,
@@ -3267,6 +3419,27 @@ export class PosRepository {
         this.accrueSaleLoyaltyPoints(input.customerId, sale.id, pricing.grandTotal, cashier.id);
       }
 
+      // Accrue employee commission on net sales (excluding tax)
+      if (status === 'completed') {
+        const repId = input.salesRepId ?? cashier.id;
+        const rep = this.state.users.find((u) => u.id === repId);
+        if (rep?.commissionRateBps && rep.commissionRateBps > 0) {
+          const commissionAmt = percentOf(netRevenue, rep.commissionRateBps);
+          if (commissionAmt > 0) {
+            this.state.employeeCommissions.push({
+              id: generateUuid(),
+              userId: rep.id,
+              saleId: sale.id,
+              type: 'earn',
+              rateBps: rep.commissionRateBps,
+              baseAmount: netRevenue,
+              amount: commissionAmt,
+              createdAt: input.asOfIso ?? ts,
+            });
+          }
+        }
+      }
+
       this.recordAuditAndSync(cashier.id, 'sale.completed', 'sale', sale.id, {
         receiptNo,
         grandTotal: pricing.grandTotal,
@@ -3467,6 +3640,11 @@ export class PosRepository {
             });
           }
         }
+      }
+
+      // Reverse proportional commission on refunded sales
+      if (sale.grandTotal > 0) {
+        this.reverseSaleCommission(sale.id, BigInt(newRefundedSum), BigInt(sale.grandTotal));
       }
 
       this.recordAuditAndSync(actor.id, 'sale.refunded', 'sale_return', returnId, {
