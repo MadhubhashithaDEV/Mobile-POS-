@@ -192,8 +192,8 @@ flowchart LR
 - [x] **M10.3** **Supermarket Mode:** Weighed goods & EAN-13 variable-weight/PLU barcode parsing (`packages/core/src/ean13.ts` + `resolveScannedBarcode` supporting weight/price prefixes & check-digit validation).
 - [x] **M10.4** **Pharmacy Mode:** Mandatory expiry dates in pharmacy mode, explicit batch selection option, near-expiry warnings, batch quarantine (`quarantineBatch`), and recall dossier (`getBatchRecallReport`).
 - [x] **M10.5** **Wholesale Mode:** Carton/case unit conversion (`bindProductUnit`, `convertToBaseQuantity`, checkout conversion to base units), tiered price lists, credit-term invoices (`issueCommercialInvoice`).
-- [ ] **M10.6** **Service Business Mode:** Non-stock service items, duration/staff assignment, basic booking/work order flow.
-- [ ] **M10.7** Mode-specific end-to-end tests verifying each business mode workflow.
+- [x] **M10.6** **Service Business Mode:** Non-stock service items, duration/staff assignment, overlapping booking guard, work order lifecycle, and commission-credited checkout (`createServiceWorkOrder`, `updateServiceWorkOrderStatus`, `settleServiceWorkOrder`).
+- [x] **M10.7** Mode-specific end-to-end tests passing across Retail, Supermarket, Restaurant/Café, Pharmacy, Wholesale, and Service modes (40/40 tests passing).
 
 ---
 
@@ -235,6 +235,6 @@ flowchart LR
 | M7 | Full Financial Accounting Engine | Complete & Tested (Cash Flow Statement enhancement pending) |
 | M8 | Purchasing & Supplier Management | Complete & Tested (Device render pending `npm install`) |
 | M9 | CRM, Loyalty & Workforce | Complete & Tested (Device render pending `npm install`) |
-| M10 | Industry-Specific Business Modes | Started (Mode engine done; vertical workflows pending) |
+| M10 | Industry-Specific Business Modes | Complete & Tested (All 8 modes verified in 40-test suite) |
 | M11 | Reporting, Exports & Advanced Offline Ops | Pending |
 | M12 | Production Hardening, Sync Readiness & Release | Pending (`[!]` hardware/security/store gates) |

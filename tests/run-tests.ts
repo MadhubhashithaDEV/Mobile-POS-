@@ -3000,6 +3000,102 @@ describe('M10.5 — Wholesale Mode: Carton/Case Unit Conversion & Commercial Inv
   });
 });
 
+describe('M10.6 — Service Business Mode: Work Orders, Staff Overlap & Commission Settlement', () => {
+  it('blocks non-service items and overlapping bookings, enforces lifecycle transitions, and credits staff commission on settlement', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Colombo Auto Care',
+      mode: 'service',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'AC',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const tech = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Roshan',
+      username: 'roshan',
+      pin: '3333',
+      role: 'cashier',
+    });
+    repo.setUserCommissionRate(setup.owner.id, tech.id, 1000); // 10%
+
+    const filter = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'OIL-FLT',
+      name: 'Oil Filter',
+      costPrice: parseMoney('500.00'),
+      basePrice: parseMoney('1000.00'),
+      trackingType: 'standard',
+    });
+    const fullService = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'SVC-FULL',
+      name: 'Full Vehicle Service',
+      costPrice: minor(0),
+      basePrice: parseMoney('8000.00'),
+      trackingType: 'service',
+    });
+
+    // Reject physical product as work-order service
+    assert.throws(() =>
+      repo.createServiceWorkOrder({
+        actorId: setup.owner.id,
+        productId: filter.id,
+        assignedStaffId: tech.id,
+        scheduledStart: '2026-12-26T09:00:00Z',
+        durationMinutes: 60,
+      })
+    );
+
+    const wo = repo.createServiceWorkOrder({
+      actorId: setup.owner.id,
+      productId: fullService.id,
+      assignedStaffId: tech.id,
+      scheduledStart: '2026-12-26T09:00:00Z',
+      durationMinutes: 60,
+      customerName: 'Mr. Fernando',
+    });
+    assert.equal(wo.scheduledEnd, '2026-12-26T10:00:00.000Z');
+
+    // Overlapping booking (09:30–10:30) rejected
+    assert.throws(
+      () =>
+        repo.createServiceWorkOrder({
+          actorId: setup.owner.id,
+          productId: fullService.id,
+          assignedStaffId: tech.id,
+          scheduledStart: '2026-12-26T09:30:00Z',
+          durationMinutes: 60,
+        }),
+      /overlapping/i
+    );
+
+    // Invalid jump straight to completed blocked
+    assert.throws(() => repo.updateServiceWorkOrderStatus(setup.owner.id, wo.id, 'completed'));
+    repo.updateServiceWorkOrderStatus(setup.owner.id, wo.id, 'in_progress');
+
+    const sale = repo.settleServiceWorkOrder({
+      actorId: setup.owner.id,
+      workOrderId: wo.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      payments: [{ method: 'cash', amount: parseMoney('8000.00'), isVerified: true }],
+    });
+    assert.equal(sale.grandTotal, parseMoney('8000.00'));
+    assert.equal(repo.listServiceWorkOrders(tech.id, 'completed').length, 1);
+    assert.equal(repo.getEmployeeCommissionSummary(tech.id).netCommission, parseMoney('800.00'));
+    assert.equal(repo.getTrialBalance().isBalanced, true);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

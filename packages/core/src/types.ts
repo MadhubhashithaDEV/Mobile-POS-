@@ -227,6 +227,7 @@ export interface Product {
   costPrice: MinorUnits;
   basePrice: MinorUnits;
   trackingType: ProductTrackingType;
+  serviceDurationMinutes?: number;
   reorderPointScaled: number;
   barcodes: string[];
   isActive: boolean;
@@ -988,6 +989,27 @@ export interface ProductRecipe {
   productId: string;
   ingredients: RecipeIngredient[];
   updatedAt: string;
+}
+
+export type ServiceWorkOrderStatus = 'scheduled' | 'in_progress' | 'completed' | 'cancelled';
+
+export interface ServiceWorkOrder {
+  id: string;
+  businessId: string;
+  workOrderNo: string;
+  productId: string;
+  customerId?: string;
+  customerName?: string;
+  assignedStaffId: string;
+  scheduledStart: string; // ISO 8601
+  scheduledEnd: string; // ISO 8601
+  durationMinutes: number;
+  quotedPrice: MinorUnits;
+  status: ServiceWorkOrderStatus;
+  notes?: string;
+  settledSaleId?: string;
+  createdBy: string;
+  createdAt: string;
 }
 
 export interface AuditLogEntry {

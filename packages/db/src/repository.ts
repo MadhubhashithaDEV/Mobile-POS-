@@ -105,6 +105,8 @@ import type {
   SaleReturn,
   SaleReturnItem,
   SerialNumberRecord,
+  ServiceWorkOrder,
+  ServiceWorkOrderStatus,
   Settlement,
   SettlementLine,
   StockBalance,
@@ -203,6 +205,7 @@ export interface PosStateSnapshot {
   restaurantOrders: RestaurantOrder[];
   kitchenTickets: KitchenTicket[];
   recipes: ProductRecipe[];
+  serviceWorkOrders: ServiceWorkOrder[];
   approvalRequests: ApprovalRequest[];
   auditLogs: AuditLogEntry[];
   syncEvents: SyncEvent[];
@@ -271,6 +274,7 @@ function emptyState(): PosStateSnapshot {
     restaurantOrders: [],
     kitchenTickets: [],
     recipes: [],
+    serviceWorkOrders: [],
     approvalRequests: [],
     auditLogs: [],
     syncEvents: [],
@@ -613,6 +617,150 @@ export class PosRepository {
     user.status = 'active';
     user.lockedUntil = undefined;
     return user;
+  }
+
+  // ---------------------------------------------------------------------------
+  // M10.6: Service Business Mode (Bookings / Work Orders & Staff Assignment)
+  // ---------------------------------------------------------------------------
+
+  createServiceWorkOrder(params: {
+    actorId: string;
+    productId: string;
+    assignedStaffId: string;
+    scheduledStart: string;
+    durationMinutes: number;
+    customerId?: string;
+    customerName?: string;
+    quotedPriceOverride?: MinorUnits;
+    notes?: string;
+  }): ServiceWorkOrder {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'sales.create');
+    const business = this.requireBusiness();
+    const product = this.state.products.find((p) => p.id === params.productId);
+    if (!product) throw new Error(`Product not found: ${params.productId}`);
+    if (product.trackingType !== 'service') {
+      throw new Error(`Product "${product.name}" is not a service item (trackingType: ${product.trackingType}).`);
+    }
+    const staff = this.requireUser(params.assignedStaffId);
+    assertSafePositiveInt(params.durationMinutes, 'service.durationMinutes');
+    const startMs = new Date(params.scheduledStart).getTime();
+    if (Number.isNaN(startMs)) {
+      throw new Error(`Invalid scheduledStart timestamp: "${params.scheduledStart}"`);
+    }
+    const endMs = startMs + params.durationMinutes * 60000;
+    const scheduledEnd = new Date(endMs).toISOString();
+
+    // Prevent double-booking the same staff member on overlapping non-cancelled slots
+    const overlap = this.state.serviceWorkOrders.find((wo) => {
+      if (wo.assignedStaffId !== staff.id) return false;
+      if (wo.status === 'cancelled' || wo.status === 'completed') return false;
+      const existingStart = new Date(wo.scheduledStart).getTime();
+      const existingEnd = new Date(wo.scheduledEnd).getTime();
+      return startMs < existingEnd && endMs > existingStart;
+    });
+    if (overlap) {
+      throw new Error(
+        `Staff member "${staff.name}" already has an overlapping booking (${overlap.workOrderNo}).`
+      );
+    }
+
+    const quotedPrice = params.quotedPriceOverride ?? product.basePrice;
+    assertSafeNonNegativeInt(quotedPrice, 'service.quotedPrice');
+    const customer = params.customerId
+      ? this.state.customers.find((c) => c.id === params.customerId)
+      : undefined;
+
+    const wo: ServiceWorkOrder = {
+      id: generateUuid(),
+      businessId: business.id,
+      workOrderNo: formatDocumentNumber('WO', this.state.serviceWorkOrders.length + 1),
+      productId: product.id,
+      customerId: customer?.id,
+      customerName: customer?.name ?? params.customerName?.trim(),
+      assignedStaffId: staff.id,
+      scheduledStart: new Date(startMs).toISOString(),
+      scheduledEnd,
+      durationMinutes: params.durationMinutes,
+      quotedPrice,
+      status: 'scheduled',
+      notes: params.notes?.trim() || undefined,
+      createdBy: actor.id,
+      createdAt: nowIso(),
+    };
+    this.state.serviceWorkOrders.push(wo);
+    return clone(wo);
+  }
+
+  updateServiceWorkOrderStatus(
+    actorId: string,
+    workOrderId: string,
+    nextStatus: ServiceWorkOrderStatus
+  ): ServiceWorkOrder {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'sales.create');
+    const wo = this.state.serviceWorkOrders.find((w) => w.id === workOrderId);
+    if (!wo) throw new Error(`Work order not found: ${workOrderId}`);
+    const allowed: Record<ServiceWorkOrderStatus, readonly ServiceWorkOrderStatus[]> = {
+      scheduled: ['in_progress', 'cancelled'],
+      in_progress: ['completed', 'cancelled'],
+      completed: [],
+      cancelled: [],
+    };
+    if (!allowed[wo.status].includes(nextStatus)) {
+      throw new Error(`Invalid work order transition: ${wo.status} -> ${nextStatus}`);
+    }
+    wo.status = nextStatus;
+    return clone(wo);
+  }
+
+  listServiceWorkOrders(
+    assignedStaffId?: string,
+    status?: ServiceWorkOrderStatus
+  ): ServiceWorkOrder[] {
+    return clone(
+      this.state.serviceWorkOrders.filter(
+        (w) =>
+          (!assignedStaffId || w.assignedStaffId === assignedStaffId) &&
+          (!status || w.status === status)
+      )
+    );
+  }
+
+  settleServiceWorkOrder(params: {
+    actorId: string;
+    workOrderId: string;
+    registerId: string;
+    warehouseId: string;
+    payments: readonly PaymentAllocationInput[];
+  }): Sale {
+    return this.runInTransaction(() => {
+      const wo = this.state.serviceWorkOrders.find((w) => w.id === params.workOrderId);
+      if (!wo) throw new Error(`Work order not found: ${params.workOrderId}`);
+      if (wo.settledSaleId) throw new Error(`Work order ${wo.workOrderNo} is already settled.`);
+      if (wo.status === 'cancelled') {
+        throw new Error(`Cannot settle cancelled work order ${wo.workOrderNo}.`);
+      }
+      const sale = this.completeSale({
+        cashierId: params.actorId,
+        registerId: params.registerId,
+        warehouseId: params.warehouseId,
+        customerId: wo.customerId,
+        salesRepId: wo.assignedStaffId,
+        lines: [
+          {
+            productId: wo.productId,
+            quantityScaled: 1000,
+            unitPriceOverride: wo.quotedPrice,
+            notes: `Work order ${wo.workOrderNo}`,
+          },
+        ],
+        payments: params.payments,
+      });
+      wo.status = 'completed';
+      wo.settledSaleId = sale.id;
+      return sale;
+    });
   }
 
   // ---------------------------------------------------------------------------
