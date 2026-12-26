@@ -178,7 +178,7 @@ flowchart LR
 - [x] **M9.2** Implement Loyalty Programs, rules, points accrual on sale, redemption, refund reversals, and immutable ledger history (`configureLoyaltyProgram`, `redeemLoyaltyPoints`, `adjustLoyaltyPoints`, `getLoyaltyHistory`).
 - [x] **M9.3** Implement Gift Cards (`issueGiftCard` deferred GL `2200` liability, `getGiftCard`, `getGiftCardHistory`, expired/balance guards, split-payment checkout redemption).
 - [x] **M9.4** Implement Promotions & Coupons engine (`createPromotion`, `createCoupon`, `evaluateCoupon`, date/min-subtotal/redemption-cap guards, atomic redemption tracking inside `completeSale`).
-- [ ] **M9.5** Implement Employee management, custom Roles & Permissions matrix UI, and PIN reset/lockout management.
+- [x] **M9.5** Implement Employee management, custom Roles & Permissions matrix UI, and PIN reset/lockout management (`employees.tsx` + `updateUserRoleAndPermissions`, `resetUserPin`, `unlockUser`, `setUserStatus`, last-admin guard, zero PIN leakage). *(Device render requires `npm install` online.)*
 - [ ] **M9.6** Implement Manager Approval flow (high-risk actions: void, refund, large discount, stock adjustment, period close).
 - [ ] **M9.7** Implement Shifts, Attendance records, and Employee Commissions.
 

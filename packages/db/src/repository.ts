@@ -64,6 +64,7 @@ import type {
   LoyaltyTransaction,
   PaymentAllocationInput,
   PaymentMethodType,
+  PermissionKey,
   PriceList,
   PriceResolutionResult,
   Product,
@@ -544,6 +545,9 @@ export class PosRepository {
   authenticateByPin(username: string, pin: string): User {
     const user = this.state.users.find((u) => u.username === username.trim().toLowerCase());
     if (!user) throw new Error('Invalid username or PIN');
+    if (user.status === 'inactive') {
+      throw new Error('Account is inactive. Contact an administrator.');
+    }
     if (isUserLockedOut(user)) {
       throw new Error('Account temporarily locked due to too many failed PIN attempts.');
     }
@@ -559,6 +563,121 @@ export class PosRepository {
     user.status = 'active';
     user.lockedUntil = undefined;
     return user;
+  }
+
+  // ---------------------------------------------------------------------------
+  // M9.5: Employee Management, Custom Permissions & PIN Reset / Unlock
+  // ---------------------------------------------------------------------------
+
+  listUsers(): Omit<User, 'pinHash' | 'pinSalt'>[] {
+    return this.state.users.map(({ pinHash: _h, pinSalt: _s, ...safe }) => clone(safe));
+  }
+
+  private countActiveEmployeeManagers(excludeUserId?: string): number {
+    return this.state.users.filter(
+      (u) =>
+        u.id !== excludeUserId &&
+        u.status === 'active' &&
+        u.permissions.includes('employees.manage')
+    ).length;
+  }
+
+  updateUserRoleAndPermissions(params: {
+    actorId: string;
+    userId: string;
+    role: DefaultRoleName;
+    permissions?: readonly PermissionKey[];
+  }): Omit<User, 'pinHash' | 'pinSalt'> {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'employees.manage');
+    const target = this.requireUser(params.userId);
+    const nextPermissions = params.permissions
+      ? Array.from(new Set(params.permissions))
+      : [...DEFAULT_ROLE_PERMISSIONS[params.role]];
+
+    if (
+      target.permissions.includes('employees.manage') &&
+      !nextPermissions.includes('employees.manage') &&
+      this.countActiveEmployeeManagers(target.id) === 0
+    ) {
+      throw new Error(
+        'Cannot remove "employees.manage" from the last active administrator/owner.'
+      );
+    }
+
+    target.role = params.role;
+    target.permissions = nextPermissions;
+    this.recordAuditAndSync(actor.id, 'user.permissions_updated', 'user', target.id, {
+      role: target.role,
+      permissionCount: target.permissions.length,
+    });
+    const { pinHash: _h, pinSalt: _s, ...safe } = target;
+    return clone(safe);
+  }
+
+  resetUserPin(params: {
+    actorId: string;
+    userId: string;
+    newPin: string;
+  }): Omit<User, 'pinHash' | 'pinSalt'> {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'employees.manage');
+    const target = this.requireUser(params.userId);
+    const { hash, salt } = hashPin(params.newPin);
+    target.pinHash = hash;
+    target.pinSalt = salt;
+    target.failedPinAttempts = 0;
+    target.lockedUntil = undefined;
+    if (target.status === 'locked') target.status = 'active';
+    // Strictly never record PIN value, hash, or salt in audit logs
+    this.recordAuditAndSync(actor.id, 'user.pin_reset', 'user', target.id, {
+      username: target.username,
+      resetBy: actor.id,
+    });
+    const { pinHash: _h, pinSalt: _s, ...safe } = target;
+    return clone(safe);
+  }
+
+  unlockUser(actorId: string, userId: string): Omit<User, 'pinHash' | 'pinSalt'> {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'employees.manage');
+    const target = this.requireUser(userId);
+    target.failedPinAttempts = 0;
+    target.lockedUntil = undefined;
+    if (target.status === 'locked') target.status = 'active';
+    this.recordAuditAndSync(actor.id, 'user.unlocked', 'user', target.id, {
+      username: target.username,
+    });
+    const { pinHash: _h, pinSalt: _s, ...safe } = target;
+    return clone(safe);
+  }
+
+  setUserStatus(
+    actorId: string,
+    userId: string,
+    status: 'active' | 'inactive'
+  ): Omit<User, 'pinHash' | 'pinSalt'> {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'employees.manage');
+    const target = this.requireUser(userId);
+    if (
+      status === 'inactive' &&
+      target.permissions.includes('employees.manage') &&
+      this.countActiveEmployeeManagers(target.id) === 0
+    ) {
+      throw new Error('Cannot deactivate the last active administrator/owner.');
+    }
+    target.status = status;
+    if (status === 'active') {
+      target.failedPinAttempts = 0;
+      target.lockedUntil = undefined;
+    }
+    this.recordAuditAndSync(actor.id, 'user.status_changed', 'user', target.id, {
+      username: target.username,
+      status,
+    });
+    const { pinHash: _h, pinSalt: _s, ...safe } = target;
+    return clone(safe);
   }
 
   // ---------------------------------------------------------------------------

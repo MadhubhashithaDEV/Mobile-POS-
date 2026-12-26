@@ -12,6 +12,7 @@ export default function MoreScreen(): React.ReactElement {
   return (
     <ScrollView style={{ backgroundColor: colors.background }} contentContainerStyle={styles.content}>
       <PosButton label={tr('nav.purchasing')} variant="secondary" onPress={() => router.push('/purchasing')} theme={themeMode} />
+      <PosButton label={tr('nav.employees')} variant="secondary" onPress={() => router.push('/employees')} theme={themeMode} />
       <PosButton label={tr('nav.hardware')} variant="secondary" onPress={() => router.push('/hardware')} theme={themeMode} />
       <PosButton label={tr('nav.settings')} variant="secondary" onPress={() => router.push('/settings')} theme={themeMode} />
     </ScrollView>

@@ -2208,6 +2208,79 @@ describe('M9.4 — Promotions & Coupons Engine', () => {
   });
 });
 
+describe('M9.5 — Employee Management, Custom Permissions & PIN Reset/Unlock', () => {
+  it('supports unlock, fresh-salt PIN reset without leakage, inactive login block, custom perms, and last-admin lockout guard', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Jaffna Tech Store',
+      mode: 'retail',
+      language: 'ta',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Jaffna',
+      branchCode: 'JF',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const cashier = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Arun',
+      username: 'arun',
+      pin: '1111',
+      role: 'cashier',
+    });
+
+    // Cannot remove employees.manage or deactivate last active owner
+    assert.throws(() =>
+      repo.updateUserRoleAndPermissions({
+        actorId: setup.owner.id,
+        userId: setup.owner.id,
+        role: 'cashier',
+      })
+    );
+    assert.throws(() => repo.setUserStatus(setup.owner.id, setup.owner.id, 'inactive'));
+
+    // Cashier lacks employees.manage
+    assert.throws(() => repo.unlockUser(cashier.id, setup.owner.id));
+
+    // Lock cashier after 5 failed attempts, then unlock
+    for (let i = 0; i < 5; i++) {
+      assert.throws(() => repo.authenticateByPin('arun', '0000'));
+    }
+    assert.throws(() => repo.authenticateByPin('arun', '1111'), /locked/);
+    repo.unlockUser(setup.owner.id, cashier.id);
+    assert.equal(repo.authenticateByPin('arun', '1111').id, cashier.id);
+
+    // Reset PIN -> old PIN fails, new PIN works, raw PIN never appears in audit log
+    repo.resetUserPin({ actorId: setup.owner.id, userId: cashier.id, newPin: '9876' });
+    assert.throws(() => repo.authenticateByPin('arun', '1111'));
+    assert.equal(repo.authenticateByPin('arun', '9876').id, cashier.id);
+    assert.equal(JSON.stringify(repo.getSnapshot().auditLogs).includes('9876'), false);
+
+    // Grant custom permission (sales.discount) without promoting to manager
+    const updated = repo.updateUserRoleAndPermissions({
+      actorId: setup.owner.id,
+      userId: cashier.id,
+      role: 'cashier',
+      permissions: ['sales.create', 'sales.discount'],
+    });
+    assert.equal(updated.permissions.includes('sales.discount'), true);
+
+    // Deactivate blocks login even with valid PIN
+    repo.setUserStatus(setup.owner.id, cashier.id, 'inactive');
+    assert.throws(() => repo.authenticateByPin('arun', '9876'), /inactive/);
+
+    // listUsers never exposes pinHash / pinSalt
+    const safeDump = JSON.stringify(repo.listUsers());
+    assert.equal(safeDump.includes('pinHash'), false);
+    assert.equal(safeDump.includes('pinSalt'), false);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

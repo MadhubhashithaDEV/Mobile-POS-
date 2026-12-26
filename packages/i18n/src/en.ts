@@ -122,6 +122,18 @@ export const en = {
   'po.debitNote': 'AP Debit Note',
   'po.cashRefund': 'Cash Refund',
   'po.batchOptional': 'Batch No (if batch-tracked)',
+  'emp.addEmployee': 'Add Employee',
+  'emp.name': 'Full Name',
+  'emp.username': 'Username',
+  'emp.role': 'Role',
+  'emp.pin': 'PIN (4-8 digits)',
+  'emp.newPin': 'New PIN (4-8 digits)',
+  'emp.resetPin': 'Reset PIN',
+  'emp.unlock': 'Unlock',
+  'emp.permissions': 'Permissions',
+  'emp.activate': 'Activate',
+  'emp.deactivate': 'Deactivate',
+  'emp.noEmployees': 'No employees found.',
 } as const;
 
 export type TranslationKey = keyof typeof en;
