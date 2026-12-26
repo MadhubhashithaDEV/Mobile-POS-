@@ -2525,6 +2525,167 @@ describe('M9.7 — Shifts, Attendance Records & Employee Commissions', () => {
   });
 });
 
+describe('M10.2 — Restaurant & Café Mode (Tables, KOT/KDS, Modifiers, Split & Recipes)', () => {
+  it('runs reservations, transfers, station-routed KOTs/KDS, guest splits, recipe costing/deduction, and frees table on settlement', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Cinnamon Bistro',
+      mode: 'restaurant',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Colombo 07',
+      branchCode: 'CB',
+      registerName: 'R1',
+      deviceName: 'iPad',
+      platform: 'ios',
+    });
+    const waiter = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Kasun',
+      username: 'kasun',
+      pin: '1111',
+      role: 'waiter',
+    });
+
+    // Ingredients + menu dishes
+    const riceRaw = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'RAW-RICE',
+      name: 'Basmati Rice (kg)',
+      costPrice: parseMoney('600.00'),
+      basePrice: parseMoney('600.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: riceRaw.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 10000, // 10 kg
+      unitCost: parseMoney('600.00'),
+    });
+    const friedRice = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'DISH-FR',
+      name: 'Chicken Fried Rice',
+      costPrice: minor(0),
+      basePrice: parseMoney('1500.00'),
+      trackingType: 'service',
+    });
+    const icedTea = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'DRK-IT',
+      name: 'Ceylon Iced Tea',
+      costPrice: minor(0),
+      basePrice: parseMoney('500.00'),
+      trackingType: 'service',
+    });
+
+    // Recipe: 0.250 kg rice per plate -> LKR 150.00 ingredient cost
+    repo.setProductRecipe({
+      actorId: setup.owner.id,
+      productId: friedRice.id,
+      ingredients: [{ ingredientProductId: riceRaw.id, quantityScaled: 250 }],
+    });
+    assert.equal(repo.computeRecipeCost(friedRice.id, setup.warehouse.id), parseMoney('150.00'));
+
+    // Floor & reservation
+    const area = repo.createDiningArea(setup.owner.id, setup.branch.id, 'Main Hall');
+    const t1 = repo.createDiningTable({
+      actorId: setup.owner.id,
+      diningAreaId: area.id,
+      label: 'T1',
+      capacity: 4,
+    });
+    const t2 = repo.createDiningTable({
+      actorId: setup.owner.id,
+      diningAreaId: area.id,
+      label: 'T2',
+      capacity: 4,
+    });
+    const res = repo.createReservation({
+      actorId: waiter.id,
+      diningTableId: t1.id,
+      customerName: 'Perera Family',
+      reservedFor: '2026-12-26T19:00:00Z',
+      partySize: 3,
+    });
+    assert.equal(repo.listDiningTables().find((t) => t.id === t1.id)!.status, 'reserved');
+    repo.seatReservation(waiter.id, res.id);
+
+    // Open dine-in order, add food + drink with modifiers & guest seats, then transfer T1 -> T2
+    const order = repo.openRestaurantOrder({
+      actorId: waiter.id,
+      branchId: setup.branch.id,
+      orderType: 'dine_in',
+      diningTableId: t1.id,
+    });
+    repo.addRestaurantOrderItem({
+      actorId: waiter.id,
+      orderId: order.id,
+      productId: friedRice.id,
+      quantityScaled: 2000, // 2 plates (consumes 0.500 kg rice)
+      modifiers: [{ name: 'Extra Egg', priceDelta: parseMoney('200.00') }],
+      course: 'main',
+      station: 'kitchen',
+      guestSeat: 1,
+    });
+    repo.addRestaurantOrderItem({
+      actorId: waiter.id,
+      orderId: order.id,
+      productId: icedTea.id,
+      quantityScaled: 1000,
+      course: 'beverage',
+      station: 'bar',
+      guestSeat: 2,
+    });
+
+    repo.transferTable(waiter.id, order.id, t2.id);
+    assert.equal(repo.listDiningTables().find((t) => t.id === t1.id)!.status, 'available');
+    assert.equal(repo.listDiningTables().find((t) => t.id === t2.id)!.status, 'occupied');
+
+    // Fire KOTs -> 1 kitchen ticket + 1 bar ticket
+    const tickets = repo.fireKitchenTickets(waiter.id, order.id);
+    assert.equal(tickets.length, 2);
+    const kot = tickets.find((k) => k.station === 'kitchen')!;
+    assert.equal(kot.diningTableLabel, 'T2');
+    // Second fire sends zero duplicates
+    assert.equal(repo.fireKitchenTickets(waiter.id, order.id).length, 0);
+
+    // KDS state machine: pending -> preparing -> ready -> served (cannot jump straight to served)
+    assert.throws(() => repo.updateKitchenTicketStatus(waiter.id, kot.id, 'served'));
+    repo.updateKitchenTicketStatus(waiter.id, kot.id, 'preparing');
+    repo.updateKitchenTicketStatus(waiter.id, kot.id, 'ready');
+    assert.equal(repo.updateKitchenTicketStatus(waiter.id, kot.id, 'served').status, 'served');
+
+    // Split bill by guest: seat 1 = 2 * 1700 = 3400, seat 2 = 500 -> total 3900
+    const splits = repo.splitRestaurantOrderByGuest(order.id);
+    assert.equal(splits.length, 2);
+    assert.equal(splits[0]!.estimatedSubtotal, parseMoney('3400.00'));
+    assert.equal(splits[1]!.estimatedSubtotal, parseMoney('500.00'));
+
+    // Settle order (owner acts as cashier) -> deducts 0.500 kg rice (LKR 300 COGS) & frees T2
+    const sale = repo.settleRestaurantOrder({
+      actorId: setup.owner.id,
+      orderId: order.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      payments: [{ method: 'cash', amount: parseMoney('3900.00'), isVerified: true }],
+    });
+    assert.equal(sale.grandTotal, parseMoney('3900.00'));
+    assert.equal(repo.getStockBalance(riceRaw.id, setup.warehouse.id), 9500);
+    assert.equal(repo.listDiningTables().find((t) => t.id === t2.id)!.status, 'available');
+
+    const pnl = repo.getProfitAndLoss();
+    assert.equal(pnl.revenue, parseMoney('3900.00'));
+    assert.equal(pnl.cogs, parseMoney('300.00'));
+    assert.equal(pnl.grossProfit, parseMoney('3600.00'));
+    assert.equal(repo.getTrialBalance().isBalanced, true);
+    assert.equal(repo.getBalanceSheet().isBalanced, true);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

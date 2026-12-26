@@ -188,7 +188,7 @@ flowchart LR
 **Goal:** Configurable operating modes in one unified app covering all 8 target Sri Lankan business types.
 
 - [x] **M10.1** Implement Business Mode Configuration Engine (`packages/core/src/business-modes.ts`) covering all 8 Sri Lankan business types.
-- [ ] **M10.2** **Restaurant & Café Mode:** Dining areas, tables, reservations, table transfers, order courses, modifiers/add-ons, Kitchen Order Tickets (KOT) + kitchen/bar routing, KDS view, split by guest/item, dine-in/takeaway/delivery, recipe costing & ingredient deduction.
+- [x] **M10.2** **Restaurant & Café Mode:** Dining areas, tables, reservations, table transfers, order courses, modifiers/add-ons, Kitchen Order Tickets (KOT) + kitchen/bar routing, KDS transitions, split by guest, dine-in/takeaway/delivery, recipe costing & automatic `recipe_consumption` deduction.
 - [ ] **M10.3** **Supermarket Mode:** Weighed goods & EAN-13 variable-weight/PLU barcode parsing, quick PLU pad.
 - [ ] **M10.4** **Pharmacy Mode:** Mandatory batch/expiry selection, near-expiry warnings, recall traceability lookup.
 - [ ] **M10.5** **Wholesale Mode:** Carton/case bulk pricing, tiered price lists, credit-term invoices.

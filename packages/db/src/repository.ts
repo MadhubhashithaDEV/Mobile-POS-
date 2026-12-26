@@ -57,6 +57,8 @@ import type {
   CustomerLedgerEntry,
   DefaultRoleName,
   DeviceRecord,
+  DiningArea,
+  DiningTable,
   EmployeeCommission,
   EmployeeShift,
   Expense,
@@ -65,9 +67,13 @@ import type {
   HeldOrder,
   JournalEntry,
   JournalLineInput,
+  KitchenStation,
+  KitchenTicket,
+  KitchenTicketStatus,
   LocaleCode,
   LoyaltyProgram,
   LoyaltyTransaction,
+  OrderModifier,
   PaymentAllocationInput,
   PaymentMethodType,
   PermissionKey,
@@ -75,13 +81,18 @@ import type {
   PriceResolutionResult,
   Product,
   ProductPrice,
+  ProductRecipe,
   ProductTrackingType,
   Promotion,
   PromotionRedemption,
   PurchaseOrder,
   PurchaseOrderLine,
   PurchaseOrderStatus,
+  RecipeIngredient,
   Register,
+  RestaurantOrder,
+  RestaurantOrderItem,
+  RestaurantOrderType,
   Sale,
   SaleItem,
   SalePayment,
@@ -103,6 +114,7 @@ import type {
   SupplierReturn,
   SupplierReturnItem,
   SyncEvent,
+  TableReservation,
   TaxMode,
   TaxRule,
   Unit,
@@ -177,6 +189,12 @@ export interface PosStateSnapshot {
   employeeShifts: EmployeeShift[];
   attendanceRecords: AttendanceRecord[];
   employeeCommissions: EmployeeCommission[];
+  diningAreas: DiningArea[];
+  diningTables: DiningTable[];
+  reservations: TableReservation[];
+  restaurantOrders: RestaurantOrder[];
+  kitchenTickets: KitchenTicket[];
+  recipes: ProductRecipe[];
   approvalRequests: ApprovalRequest[];
   auditLogs: AuditLogEntry[];
   syncEvents: SyncEvent[];
@@ -237,6 +255,12 @@ function emptyState(): PosStateSnapshot {
     employeeShifts: [],
     attendanceRecords: [],
     employeeCommissions: [],
+    diningAreas: [],
+    diningTables: [],
+    reservations: [],
+    restaurantOrders: [],
+    kitchenTickets: [],
+    recipes: [],
     approvalRequests: [],
     auditLogs: [],
     syncEvents: [],
@@ -578,6 +602,484 @@ export class PosRepository {
     user.status = 'active';
     user.lockedUntil = undefined;
     return user;
+  }
+
+  // ---------------------------------------------------------------------------
+  // M10.2: Restaurant & Café Mode (Tables, KOT/KDS, Modifiers, Split, Recipes)
+  // ---------------------------------------------------------------------------
+
+  createDiningArea(actorId: string, branchId: string, name: string): DiningArea {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'restaurant.manage');
+    const branch = this.state.branches.find((b) => b.id === branchId);
+    if (!branch) throw new Error(`Branch not found: ${branchId}`);
+    const area: DiningArea = {
+      id: generateUuid(),
+      branchId: branch.id,
+      name: assertNonEmpty(name, 'diningArea.name'),
+    };
+    this.state.diningAreas.push(area);
+    return clone(area);
+  }
+
+  createDiningTable(params: {
+    actorId: string;
+    diningAreaId: string;
+    label: string;
+    capacity: number;
+  }): DiningTable {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'restaurant.manage');
+    const area = this.state.diningAreas.find((a) => a.id === params.diningAreaId);
+    if (!area) throw new Error(`Dining area not found: ${params.diningAreaId}`);
+    assertSafePositiveInt(params.capacity, 'table.capacity');
+    const label = assertNonEmpty(params.label, 'table.label');
+    if (
+      this.state.diningTables.some(
+        (t) => t.diningAreaId === area.id && t.label.toLowerCase() === label.toLowerCase()
+      )
+    ) {
+      throw new Error(`Table "${label}" already exists in area "${area.name}".`);
+    }
+    const table: DiningTable = {
+      id: generateUuid(),
+      diningAreaId: area.id,
+      label,
+      capacity: params.capacity,
+      status: 'available',
+    };
+    this.state.diningTables.push(table);
+    return clone(table);
+  }
+
+  listDiningTables(): DiningTable[] {
+    return clone(this.state.diningTables);
+  }
+
+  createReservation(params: {
+    actorId: string;
+    diningTableId: string;
+    customerName: string;
+    reservedFor: string;
+    partySize: number;
+  }): TableReservation {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'restaurant.manage');
+    const table = this.state.diningTables.find((t) => t.id === params.diningTableId);
+    if (!table) throw new Error(`Dining table not found: ${params.diningTableId}`);
+    assertSafePositiveInt(params.partySize, 'reservation.partySize');
+    if (params.partySize > table.capacity) {
+      throw new Error(
+        `Party size (${params.partySize}) exceeds table "${table.label}" capacity (${table.capacity}).`
+      );
+    }
+    const res: TableReservation = {
+      id: generateUuid(),
+      diningTableId: table.id,
+      customerName: assertNonEmpty(params.customerName, 'reservation.customerName'),
+      reservedFor: assertNonEmpty(params.reservedFor, 'reservation.reservedFor'),
+      partySize: params.partySize,
+      status: 'confirmed',
+      createdAt: nowIso(),
+    };
+    if (table.status === 'available') table.status = 'reserved';
+    this.state.reservations.push(res);
+    return clone(res);
+  }
+
+  seatReservation(actorId: string, reservationId: string): TableReservation {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'restaurant.manage');
+    const res = this.state.reservations.find((r) => r.id === reservationId);
+    if (!res) throw new Error(`Reservation not found: ${reservationId}`);
+    if (res.status !== 'confirmed') {
+      throw new Error(`Reservation is not confirmed (status: ${res.status}).`);
+    }
+    const table = this.state.diningTables.find((t) => t.id === res.diningTableId);
+    if (table) table.status = 'occupied';
+    res.status = 'seated';
+    return clone(res);
+  }
+
+  setProductRecipe(params: {
+    actorId: string;
+    productId: string;
+    ingredients: readonly RecipeIngredient[];
+  }): ProductRecipe {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'inventory.manage');
+    const product = this.state.products.find((p) => p.id === params.productId);
+    if (!product) throw new Error(`Product not found: ${params.productId}`);
+    if (params.ingredients.length === 0) {
+      throw new Error('Recipe must contain at least one ingredient.');
+    }
+    for (const ing of params.ingredients) {
+      if (ing.ingredientProductId === product.id) {
+        throw new Error('A product cannot be an ingredient of its own recipe.');
+      }
+      if (!this.state.products.some((p) => p.id === ing.ingredientProductId)) {
+        throw new Error(`Ingredient product not found: ${ing.ingredientProductId}`);
+      }
+      assertSafePositiveInt(ing.quantityScaled, 'recipe.quantityScaled');
+    }
+
+    const existingIdx = this.state.recipes.findIndex((r) => r.productId === product.id);
+    const recipe: ProductRecipe = {
+      productId: product.id,
+      ingredients: clone([...params.ingredients]),
+      updatedAt: nowIso(),
+    };
+    if (existingIdx >= 0) this.state.recipes[existingIdx] = recipe;
+    else this.state.recipes.push(recipe);
+    return clone(recipe);
+  }
+
+  computeRecipeCost(productId: string, warehouseId: string): MinorUnits {
+    const recipe = this.state.recipes.find((r) => r.productId === productId);
+    if (!recipe) return minor(0);
+    let total = 0n;
+    for (const ing of recipe.ingredients) {
+      const bal = this.state.stockBalances.find(
+        (b) => b.productId === ing.ingredientProductId && b.warehouseId === warehouseId
+      );
+      const prod = this.state.products.find((p) => p.id === ing.ingredientProductId);
+      const unitCost = bal?.avgUnitCost ?? prod?.costPrice ?? 0;
+      total += (BigInt(ing.quantityScaled) * BigInt(unitCost) + 500n) / 1000n;
+    }
+    return minor(Number(total));
+  }
+
+  openRestaurantOrder(params: {
+    actorId: string;
+    branchId: string;
+    orderType: RestaurantOrderType;
+    diningTableId?: string;
+  }): RestaurantOrder {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(params.actorId);
+      assertPermission(actor, 'restaurant.manage');
+      if (params.orderType === 'dine_in') {
+        if (!params.diningTableId) {
+          throw new Error('A dining table is required for dine_in orders.');
+        }
+        const table = this.state.diningTables.find((t) => t.id === params.diningTableId);
+        if (!table) throw new Error(`Dining table not found: ${params.diningTableId}`);
+        if (table.activeOrderId) {
+          throw new Error(`Table "${table.label}" already has an open order.`);
+        }
+        const ts = nowIso();
+        const order: RestaurantOrder = {
+          id: generateUuid(),
+          branchId: params.branchId,
+          diningTableId: table.id,
+          orderType: params.orderType,
+          status: 'open',
+          waiterId: actor.id,
+          items: [],
+          createdAt: ts,
+          updatedAt: ts,
+        };
+        table.status = 'occupied';
+        table.activeOrderId = order.id;
+        this.state.restaurantOrders.push(order);
+        return clone(order);
+      }
+
+      const ts = nowIso();
+      const order: RestaurantOrder = {
+        id: generateUuid(),
+        branchId: params.branchId,
+        orderType: params.orderType,
+        status: 'open',
+        waiterId: actor.id,
+        items: [],
+        createdAt: ts,
+        updatedAt: ts,
+      };
+      this.state.restaurantOrders.push(order);
+      return clone(order);
+    });
+  }
+
+  transferTable(actorId: string, orderId: string, toTableId: string): RestaurantOrder {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(actorId);
+      assertPermission(actor, 'restaurant.manage');
+      const order = this.state.restaurantOrders.find((o) => o.id === orderId);
+      if (!order || order.status !== 'open') {
+        throw new Error(`Open restaurant order not found: ${orderId}`);
+      }
+      if (!order.diningTableId) {
+        throw new Error('Only dine_in orders can be transferred between tables.');
+      }
+      const fromTable = this.state.diningTables.find((t) => t.id === order.diningTableId);
+      const toTable = this.state.diningTables.find((t) => t.id === toTableId);
+      if (!toTable) throw new Error(`Destination table not found: ${toTableId}`);
+      if (toTable.activeOrderId) {
+        throw new Error(`Destination table "${toTable.label}" is already occupied.`);
+      }
+      if (fromTable) {
+        fromTable.status = 'available';
+        fromTable.activeOrderId = undefined;
+      }
+      toTable.status = 'occupied';
+      toTable.activeOrderId = order.id;
+      order.diningTableId = toTable.id;
+      order.updatedAt = nowIso();
+      return clone(order);
+    });
+  }
+
+  addRestaurantOrderItem(params: {
+    actorId: string;
+    orderId: string;
+    productId: string;
+    quantityScaled: number;
+    modifiers?: readonly OrderModifier[];
+    course?: string;
+    station?: KitchenStation;
+    guestSeat?: number;
+    notes?: string;
+  }): RestaurantOrder {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'restaurant.manage');
+    const order = this.state.restaurantOrders.find((o) => o.id === params.orderId);
+    if (!order || order.status !== 'open') {
+      throw new Error(`Open restaurant order not found: ${params.orderId}`);
+    }
+    const product = this.state.products.find((p) => p.id === params.productId);
+    if (!product) throw new Error(`Product not found: ${params.productId}`);
+    assertSafePositiveInt(params.quantityScaled, 'quantityScaled');
+
+    const modifiers = clone([...(params.modifiers ?? [])]);
+    const modTotal = sumMoney(modifiers.map((m) => m.priceDelta));
+    const unitPrice = addMoney(product.basePrice, modTotal);
+
+    const item: RestaurantOrderItem = {
+      id: generateUuid(),
+      orderId: order.id,
+      productId: product.id,
+      quantityScaled: params.quantityScaled,
+      unitPrice,
+      modifiers,
+      course: params.course?.trim() || 'main',
+      station: params.station ?? 'kitchen',
+      guestSeat: params.guestSeat ?? 1,
+      notes: params.notes?.trim() || undefined,
+      sentToKitchen: false,
+    };
+    order.items.push(item);
+    order.updatedAt = nowIso();
+    return clone(order);
+  }
+
+  fireKitchenTickets(actorId: string, orderId: string): KitchenTicket[] {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'restaurant.manage');
+    const order = this.state.restaurantOrders.find((o) => o.id === orderId);
+    if (!order || order.status !== 'open') {
+      throw new Error(`Open restaurant order not found: ${orderId}`);
+    }
+    const unsent = order.items.filter((i) => !i.sentToKitchen);
+    if (unsent.length === 0) return [];
+
+    const byStation = new Map<KitchenStation, RestaurantOrderItem[]>();
+    for (const item of unsent) {
+      const list = byStation.get(item.station) ?? [];
+      list.push(item);
+      byStation.set(item.station, list);
+    }
+
+    const tableLabel = order.diningTableId
+      ? this.state.diningTables.find((t) => t.id === order.diningTableId)?.label
+      : undefined;
+    const ts = nowIso();
+    const created: KitchenTicket[] = [];
+
+    for (const [station, stationItems] of byStation.entries()) {
+      const ticket: KitchenTicket = {
+        id: generateUuid(),
+        ticketNo: formatDocumentNumber(
+          station === 'bar' ? 'BAR' : 'KOT',
+          this.state.kitchenTickets.length + 1
+        ),
+        orderId: order.id,
+        diningTableLabel: tableLabel,
+        station,
+        status: 'pending',
+        items: stationItems.map((si) => ({
+          productId: si.productId,
+          productName: this.state.products.find((p) => p.id === si.productId)?.name ?? si.productId,
+          quantityScaled: si.quantityScaled,
+          course: si.course,
+          modifiers: si.modifiers.map((m) => m.name),
+          notes: si.notes,
+        })),
+        createdAt: ts,
+        updatedAt: ts,
+      };
+      this.state.kitchenTickets.push(ticket);
+      created.push(clone(ticket));
+      for (const si of stationItems) si.sentToKitchen = true;
+    }
+
+    order.updatedAt = ts;
+    return created;
+  }
+
+  updateKitchenTicketStatus(
+    actorId: string,
+    ticketId: string,
+    nextStatus: KitchenTicketStatus
+  ): KitchenTicket {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'restaurant.manage');
+    const ticket = this.state.kitchenTickets.find((k) => k.id === ticketId);
+    if (!ticket) throw new Error(`Kitchen ticket not found: ${ticketId}`);
+    const allowed: Record<KitchenTicketStatus, readonly KitchenTicketStatus[]> = {
+      pending: ['preparing'],
+      preparing: ['ready'],
+      ready: ['served'],
+      served: [],
+    };
+    if (!allowed[ticket.status].includes(nextStatus)) {
+      throw new Error(`Invalid KOT status transition: ${ticket.status} -> ${nextStatus}`);
+    }
+    ticket.status = nextStatus;
+    ticket.updatedAt = nowIso();
+    return clone(ticket);
+  }
+
+  listKitchenTickets(station?: KitchenStation, status?: KitchenTicketStatus): KitchenTicket[] {
+    return clone(
+      this.state.kitchenTickets.filter(
+        (k) => (!station || k.station === station) && (!status || k.status === status)
+      )
+    );
+  }
+
+  splitRestaurantOrderByGuest(orderId: string): {
+    guestSeat: number;
+    lines: CartLineInput[];
+    estimatedSubtotal: MinorUnits;
+  }[] {
+    const order = this.state.restaurantOrders.find((o) => o.id === orderId);
+    if (!order) throw new Error(`Restaurant order not found: ${orderId}`);
+    const grouped = new Map<number, RestaurantOrderItem[]>();
+    for (const item of order.items) {
+      const list = grouped.get(item.guestSeat) ?? [];
+      list.push(item);
+      grouped.set(item.guestSeat, list);
+    }
+    return Array.from(grouped.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([guestSeat, items]) => {
+        const lines: CartLineInput[] = items.map((i) => ({
+          productId: i.productId,
+          quantityScaled: i.quantityScaled,
+          unitPriceOverride: i.unitPrice,
+          notes: i.modifiers.map((m) => m.name).join(', ') || undefined,
+        }));
+        const subtotal = sumMoney(
+          items.map((i) =>
+            minor(Number((BigInt(i.unitPrice) * BigInt(i.quantityScaled) + 500n) / 1000n))
+          )
+        );
+        return { guestSeat, lines, estimatedSubtotal: subtotal };
+      });
+  }
+
+  settleRestaurantOrder(params: {
+    actorId: string;
+    orderId: string;
+    registerId: string;
+    warehouseId: string;
+    payments: readonly PaymentAllocationInput[];
+    customerId?: string;
+  }): Sale {
+    return this.runInTransaction(() => {
+      const business = this.requireBusiness();
+      const order = this.state.restaurantOrders.find((o) => o.id === params.orderId);
+      if (!order || order.status !== 'open') {
+        throw new Error(`Open restaurant order not found: ${params.orderId}`);
+      }
+      if (order.items.length === 0) {
+        throw new Error('Cannot settle an empty restaurant order.');
+      }
+
+      const lines: CartLineInput[] = order.items.map((i) => ({
+        productId: i.productId,
+        quantityScaled: i.quantityScaled,
+        unitPriceOverride: i.unitPrice,
+        notes: i.modifiers.map((m) => m.name).join(', ') || undefined,
+      }));
+
+      const sale = this.completeSale({
+        cashierId: params.actorId,
+        registerId: params.registerId,
+        warehouseId: params.warehouseId,
+        customerId: params.customerId,
+        lines,
+        payments: params.payments,
+      });
+
+      // Deduct recipe ingredients & post COGS/Inventory journal entry
+      let totalRecipeCogs = minor(0);
+      for (const item of order.items) {
+        const recipe = this.state.recipes.find((r) => r.productId === item.productId);
+        if (!recipe) continue;
+        for (const ing of recipe.ingredients) {
+          const consumeQtyScaled = Number(
+            (BigInt(ing.quantityScaled) * BigInt(item.quantityScaled) + 500n) / 1000n
+          );
+          if (consumeQtyScaled <= 0) continue;
+          const bal = this.getOrCreateBalance(ing.ingredientProductId, params.warehouseId);
+          const unitCost = bal.avgUnitCost;
+          this.applyStockMovement({
+            productId: ing.ingredientProductId,
+            warehouseId: params.warehouseId,
+            movementType: 'recipe_consumption',
+            quantityDeltaScaled: -consumeQtyScaled,
+            unitCost,
+            referenceType: 'restaurant_order',
+            referenceId: order.id,
+            notes: `Recipe consumption for ${sale.receiptNo}`,
+            createdBy: params.actorId,
+          });
+          const ingCost = minor(
+            Number((BigInt(consumeQtyScaled) * BigInt(unitCost) + 500n) / 1000n)
+          );
+          totalRecipeCogs = addMoney(totalRecipeCogs, ingCost);
+        }
+      }
+
+      if (totalRecipeCogs > 0) {
+        this.postJournal({
+          sourceType: 'recipe_consumption',
+          sourceId: sale.id,
+          description: `Recipe COGS for ${sale.receiptNo}`,
+          createdBy: params.actorId,
+          lines: [
+            { accountCode: '5000', debit: totalRecipeCogs, credit: minor(0), currency: business.currency },
+            { accountCode: '1200', debit: minor(0), credit: totalRecipeCogs, currency: business.currency },
+          ],
+        });
+      }
+
+      order.status = 'settled';
+      order.settledSaleId = sale.id;
+      order.updatedAt = nowIso();
+
+      if (order.diningTableId) {
+        const table = this.state.diningTables.find((t) => t.id === order.diningTableId);
+        if (table) {
+          table.status = 'available';
+          table.activeOrderId = undefined;
+        }
+      }
+
+      return sale;
+    });
   }
 
   // ---------------------------------------------------------------------------

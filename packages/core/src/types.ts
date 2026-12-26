@@ -866,6 +866,99 @@ export interface EmployeeCommission {
   createdAt: string;
 }
 
+export interface DiningArea {
+  id: string;
+  branchId: string;
+  name: string;
+}
+
+export type DiningTableStatus = 'available' | 'occupied' | 'reserved';
+
+export interface DiningTable {
+  id: string;
+  diningAreaId: string;
+  label: string;
+  capacity: number;
+  status: DiningTableStatus;
+  activeOrderId?: string;
+}
+
+export interface TableReservation {
+  id: string;
+  diningTableId: string;
+  customerName: string;
+  reservedFor: string; // ISO 8601
+  partySize: number;
+  status: 'confirmed' | 'seated' | 'cancelled';
+  createdAt: string;
+}
+
+export type RestaurantOrderType = 'dine_in' | 'takeaway' | 'delivery';
+export type KitchenStation = 'kitchen' | 'bar';
+export type KitchenTicketStatus = 'pending' | 'preparing' | 'ready' | 'served';
+
+export interface OrderModifier {
+  name: string;
+  priceDelta: MinorUnits;
+}
+
+export interface RestaurantOrderItem {
+  id: string;
+  orderId: string;
+  productId: string;
+  quantityScaled: number;
+  unitPrice: MinorUnits; // snapshot including modifiers
+  modifiers: OrderModifier[];
+  course: string; // e.g. 'starter', 'main', 'dessert', 'beverage'
+  station: KitchenStation;
+  guestSeat: number;
+  notes?: string;
+  sentToKitchen: boolean;
+}
+
+export interface RestaurantOrder {
+  id: string;
+  branchId: string;
+  diningTableId?: string;
+  orderType: RestaurantOrderType;
+  status: 'open' | 'settled' | 'cancelled';
+  waiterId: string;
+  items: RestaurantOrderItem[];
+  settledSaleId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface KitchenTicket {
+  id: string;
+  ticketNo: string;
+  orderId: string;
+  diningTableLabel?: string;
+  station: KitchenStation;
+  status: KitchenTicketStatus;
+  items: {
+    productId: string;
+    productName: string;
+    quantityScaled: number;
+    course: string;
+    modifiers: string[];
+    notes?: string;
+  }[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RecipeIngredient {
+  ingredientProductId: string;
+  quantityScaled: number; // quantity per 1.000 unit of finished dish
+}
+
+export interface ProductRecipe {
+  productId: string;
+  ingredients: RecipeIngredient[];
+  updatedAt: string;
+}
+
 export interface AuditLogEntry {
   id: string;
   businessId: string;
