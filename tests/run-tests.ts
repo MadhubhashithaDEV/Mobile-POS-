@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 
 import {
@@ -3763,5 +3764,30 @@ describe('M11.6 — Reports Dashboard & Full Ledger Reconciliation', () => {
 
     const csvExport = repo.exportReport(setup.owner.id, 'sales_analytics', 'csv');
     assert.ok(csvExport.bytes.length > 0);
+  });
+});
+
+describe('M12.1 — Optional Backend & Sync API Blueprint', () => {
+  it('validates OpenAPI 3.1 sync endpoints, BigInt-only Prisma schema, and conflict resolution protocol docs', () => {
+    assert.equal(existsSync('Docs/SyncBlueprint.md'), true);
+    assert.equal(existsSync('Docs/openapi-sync.yaml'), true);
+    assert.equal(existsSync('Docs/prisma-sync.schema.prisma'), true);
+
+    const openapi = readFileSync('Docs/openapi-sync.yaml', 'utf8');
+    assert.ok(openapi.includes('openapi: 3.1.0'));
+    assert.ok(openapi.includes('/v1/sync/push:'));
+    assert.ok(openapi.includes('/v1/sync/pull:'));
+    assert.ok(openapi.includes('/v1/sync/conflicts/{conflictId}/resolve:'));
+    assert.ok(openapi.includes('/v1/backups/upload:'));
+
+    const prisma = readFileSync('Docs/prisma-sync.schema.prisma', 'utf8');
+    assert.equal(/^\s+\w+\s+Float\b/m.test(prisma), false);
+    assert.ok(prisma.includes('BigInt'));
+    assert.ok(prisma.includes('model SyncEvent'));
+    assert.ok(prisma.includes('model SyncConflict'));
+
+    const blueprint = readFileSync('Docs/SyncBlueprint.md', 'utf8');
+    assert.ok(blueprint.includes('strictly optional'));
+    assert.ok(blueprint.includes('reverses_event_id'));
   });
 });

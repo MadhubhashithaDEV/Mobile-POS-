@@ -1,0 +1,266 @@
+openapi: 3.1.0
+info:
+  title: SriLanka POS Optional Sync & Backup API
+  version: 1.0.0
+  description: >
+    Optional multi-device sync and encrypted backup API for the offline-first
+    SriLanka Mobile POS System. All monetary fields are integer minor units
+    (int64, 1 LKR = 100) and quantities are scaled by 1000.
+servers:
+  - url: https://api.example.pos.lk
+    description: Future optional NestJS sync gateway
+security:
+  - bearerAuth: []
+paths:
+  /v1/sync/push:
+    post:
+      summary: Push local sync_events batch idempotently
+      operationId: pushSyncEvents
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncPushRequest'
+      responses:
+        '200':
+          description: Batch processed with per-event statuses
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncPushResponse'
+  /v1/sync/pull:
+    get:
+      summary: Pull remote sync_events after serverCursor
+      operationId: pullSyncEvents
+      parameters:
+        - name: branchId
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 200
+      responses:
+        '200':
+          description: Ordered remote events and nextCursor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncPullResponse'
+  /v1/sync/conflicts/{conflictId}/resolve:
+    post:
+      summary: Resolve a flagged sync conflict
+      operationId: resolveSyncConflict
+      parameters:
+        - name: conflictId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveConflictRequest'
+      responses:
+        '200':
+          description: Conflict resolved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncConflictRecord'
+  /v1/backups/upload:
+    post:
+      summary: Upload an encrypted BackupEnvelope for optional cloud retention
+      operationId: uploadEncryptedBackup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BackupUploadRequest'
+      responses:
+        '201':
+          description: Backup manifest stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupManifest'
+  /v1/backups/latest:
+    get:
+      summary: Fetch metadata for latest encrypted backup
+      operationId: getLatestBackup
+      parameters:
+        - name: businessId
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Latest backup manifest
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupManifest'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    SyncEventDto:
+      type: object
+      required: [id, localSeq, deviceId, userId, entityType, entityId, eventType, payloadJson, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        localSeq:
+          type: integer
+          format: int64
+        deviceId:
+          type: string
+        userId:
+          type: string
+          format: uuid
+        entityType:
+          type: string
+        entityId:
+          type: string
+          format: uuid
+        eventType:
+          type: string
+        payloadJson:
+          type: string
+        reversesEventId:
+          type: string
+          format: uuid
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+    SyncPushRequest:
+      type: object
+      required: [businessId, branchId, deviceId, events]
+      properties:
+        businessId:
+          type: string
+          format: uuid
+        branchId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/SyncEventDto'
+    SyncPushResponse:
+      type: object
+      required: [acceptedIds, conflicts, serverCursor]
+      properties:
+        acceptedIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+        conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/SyncConflictRecord'
+        serverCursor:
+          type: integer
+          format: int64
+    SyncPullResponse:
+      type: object
+      required: [events, nextCursor, hasMore]
+      properties:
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/SyncEventDto'
+        nextCursor:
+          type: integer
+          format: int64
+        hasMore:
+          type: boolean
+    SyncConflictRecord:
+      type: object
+      required: [id, syncEventId, conflictReason, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        syncEventId:
+          type: string
+          format: uuid
+        conflictReason:
+          type: string
+        resolution:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+    ResolveConflictRequest:
+      type: object
+      required: [resolution, resolvedByUserId]
+      properties:
+        resolution:
+          type: string
+          enum: [keep_local, accept_server, compensating_entry]
+        resolvedByUserId:
+          type: string
+          format: uuid
+        notes:
+          type: string
+    BackupManifest:
+      type: object
+      required: [backupId, businessId, createdAt, schemaVersion, encrypted, checksumSha256, sizeBytes]
+      properties:
+        backupId:
+          type: string
+          format: uuid
+        businessId:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        schemaVersion:
+          type: integer
+        encrypted:
+          type: boolean
+        checksumSha256:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+    BackupUploadRequest:
+      type: object
+      required: [manifest, payloadCiphertext]
+      properties:
+        manifest:
+          $ref: '#/components/schemas/BackupManifest'
+        payloadCiphertext:
+          type: string

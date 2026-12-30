@@ -1,0 +1,175 @@
+// Optional PostgreSQL Prisma Schema Blueprint (M12.1)
+// All money fields use BigInt (minor units: 1 LKR = 100) and quantities use BigInt (x1000).
+// Zero Float columns are permitted for currency or inventory math.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Business {
+  id               String          @id @db.Uuid
+  name             String
+  mode             String
+  currency         String          @default("LKR")
+  taxMode          String          @default("none")
+  allowCreditSales Boolean         @default(false)
+  createdAt        DateTime        @default(now())
+  branches         Branch[]
+  users            User[]
+  products         Product[]
+  sales            Sale[]
+  journalEntries   JournalEntry[]
+  syncEvents       SyncEvent[]
+  backups          BackupArtifact[]
+}
+
+model Branch {
+  id         String     @id @db.Uuid
+  businessId String     @db.Uuid
+  name       String
+  code       String
+  business   Business   @relation(fields: [businessId], references: [id])
+  registers  Register[]
+  sales      Sale[]
+
+  @@index([businessId])
+}
+
+model Register {
+  id       String @id @db.Uuid
+  branchId String @db.Uuid
+  name     String
+  branch   Branch @relation(fields: [branchId], references: [id])
+}
+
+model User {
+  id           String   @id @db.Uuid
+  businessId   String   @db.Uuid
+  name         String
+  username     String
+  role         String
+  isActive     Boolean  @default(true)
+  business     Business @relation(fields: [businessId], references: [id])
+
+  @@unique([businessId, username])
+}
+
+model Product {
+  id                String          @id @db.Uuid
+  businessId        String          @db.Uuid
+  sku               String
+  name              String
+  costPriceMinor    BigInt
+  basePriceMinor    BigInt
+  reorderPointScale BigInt          @default(0)
+  business          Business        @relation(fields: [businessId], references: [id])
+  movements         StockMovement[]
+
+  @@unique([businessId, sku])
+}
+
+model StockMovement {
+  id            String   @id @db.Uuid
+  productId     String   @db.Uuid
+  warehouseId   String   @db.Uuid
+  movementType  String
+  quantityScale BigInt
+  unitCostMinor BigInt
+  referenceId   String?  @db.Uuid
+  createdAt     DateTime @default(now())
+  product       Product  @relation(fields: [productId], references: [id])
+
+  @@index([productId, createdAt])
+}
+
+model Sale {
+  id            String   @id @db.Uuid
+  businessId    String   @db.Uuid
+  branchId      String   @db.Uuid
+  receiptNo     String
+  status        String
+  subtotalMinor BigInt
+  discountMinor BigInt
+  taxMinor      BigInt
+  grandTotal    BigInt
+  createdAt     DateTime @default(now())
+  business      Business @relation(fields: [businessId], references: [id])
+  branch        Branch   @relation(fields: [branchId], references: [id])
+
+  @@unique([businessId, receiptNo])
+  @@index([businessId, createdAt])
+}
+
+model JournalEntry {
+  id          String        @id @db.Uuid
+  businessId  String        @db.Uuid
+  entryNo     String
+  sourceType  String
+  sourceId    String        @db.Uuid
+  description String
+  createdAt   DateTime      @default(now())
+  business    Business      @relation(fields: [businessId], references: [id])
+  lines       JournalLine[]
+
+  @@index([businessId, createdAt])
+}
+
+model JournalLine {
+  id             String       @id @db.Uuid
+  journalEntryId String       @db.Uuid
+  accountCode    String
+  debitMinor     BigInt
+  creditMinor    BigInt
+  journalEntry   JournalEntry @relation(fields: [journalEntryId], references: [id])
+
+  @@index([accountCode])
+}
+
+model SyncEvent {
+  id              String         @id @db.Uuid
+  businessId      String         @db.Uuid
+  serverSeq       BigInt         @default(autoincrement())
+  localSeq        BigInt
+  deviceId        String
+  userId          String         @db.Uuid
+  entityType      String
+  entityId        String         @db.Uuid
+  eventType       String
+  payloadJson     String
+  status          String
+  reversesEventId String?        @db.Uuid
+  createdAt       DateTime       @default(now())
+  business        Business       @relation(fields: [businessId], references: [id])
+  conflicts       SyncConflict[]
+
+  @@unique([businessId, serverSeq])
+  @@index([businessId, status])
+}
+
+model SyncConflict {
+  id             String    @id @db.Uuid
+  syncEventId    String    @db.Uuid
+  conflictReason String
+  resolution     String?
+  createdAt      DateTime  @default(now())
+  syncEvent      SyncEvent @relation(fields: [syncEventId], references: [id])
+}
+
+model BackupArtifact {
+  backupId       String   @id @db.Uuid
+  businessId     String   @db.Uuid
+  schemaVersion  Int
+  encrypted      Boolean
+  checksumSha256 String
+  sizeBytes      BigInt
+  storageKey     String
+  createdAt      DateTime @default(now())
+  business       Business @relation(fields: [businessId], references: [id])
+
+  @@index([businessId, createdAt])
+}
