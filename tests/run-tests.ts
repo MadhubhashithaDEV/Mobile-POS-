@@ -30,11 +30,13 @@ import {
   MIGRATIONS,
   NoopOfflineRemoteBackupProvider,
   PosRepository,
+  createBackupEnvelope,
   createPassphraseBackupCrypto,
   evaluateStorageHealth,
   isBackupDue,
   listDeclaredTables,
   pruneBackupHistory,
+  runIntegrityCheck,
   runMigrations,
   type AppliedMigrationRow,
   type RemoteBackupProvider,
@@ -3880,5 +3882,305 @@ describe('M12.2 — Sync Queue Inspector, Conflict Manager & Optional Remote Bac
     };
     const uploaded = await repo.uploadBackupToRemote(setup.owner.id, envelope, mockRemote);
     assert.ok(uploaded.remoteKey.includes(envelope.manifest.checksumSha256));
+  });
+});
+
+describe('M12.3 — Database Stress (10k Products / 50k Sale Lines), Migration Rollback & Crash-Recovery', () => {
+  it('queries and reconciles 10,000 products and 50,000 sale lines within performance bounds', async () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Mega Scale Mart',
+      mode: 'supermarket',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'MS',
+      registerName: 'R1',
+      deviceName: 'Device-1',
+      platform: 'android',
+    });
+
+    const snap = repo.getSnapshot();
+    const unitCost = parseMoney('100.00');
+    const unitPrice = parseMoney('150.00');
+    const accId = (code: string) => snap.accounts.find((a) => a.code === code)!.id;
+
+    // Seed 10,000 products & 10,000 opening stock movements (10 units each)
+    for (let i = 0; i < 10_000; i++) {
+      const prodId = `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+      snap.products.push({
+        id: prodId,
+        businessId: setup.business.id,
+        sku: `SKU-${i}`,
+        name: `Product ${i}`,
+        barcodes: [],
+        trackingType: 'standard',
+        costPrice: unitCost,
+        basePrice: unitPrice,
+        reorderPointScaled: 0,
+        isActive: true,
+        createdAt: '2026-12-30T00:00:00Z',
+        updatedAt: '2026-12-30T00:00:00Z',
+      });
+      snap.stockMovements.push({
+        id: `00000000-0000-4000-9000-${String(i).padStart(12, '0')}`,
+        productId: prodId,
+        warehouseId: setup.warehouse.id,
+        movementType: 'opening_stock',
+        quantityScaled: 10_000,
+        unitCost,
+        referenceType: 'opening_balance',
+        referenceId: setup.warehouse.id,
+        createdBy: setup.owner.id,
+        createdAt: '2026-12-30T00:00:00Z',
+      });
+      snap.stockBalances.push({
+        productId: prodId,
+        warehouseId: setup.warehouse.id,
+        quantityScaled: 5_000,
+        reservedQuantityScaled: 0,
+        avgUnitCost: unitCost,
+        updatedAt: '2026-12-31T01:00:00Z',
+      });
+    }
+    const jeOpenId = generateUuid();
+    snap.journalEntries.push({
+      id: jeOpenId,
+      businessId: setup.business.id,
+      entryNo: 'JE-OPEN-10K',
+      sourceType: 'opening_balance',
+      sourceId: setup.warehouse.id,
+      description: 'Opening inventory 10k SKUs',
+      status: 'posted',
+      postingDate: '2026-12-30',
+      createdBy: setup.owner.id,
+      createdAt: '2026-12-30T00:00:00Z',
+      lines: [
+        { id: generateUuid(), journalEntryId: jeOpenId, accountId: accId('1200'), accountCode: '1200', debit: minor(10_000 * 10 * 10_000), credit: minor(0), currency: 'LKR' },
+        { id: generateUuid(), journalEntryId: jeOpenId, accountId: accId('3000'), accountCode: '3000', debit: minor(0), credit: minor(10_000 * 10 * 10_000), currency: 'LKR' },
+      ],
+    });
+
+    // Seed 10,000 sales x 5 lines = 50,000 sale lines (1 unit/line @ 150 LKR, COGS 100 LKR)
+    for (let s = 0; s < 10_000; s++) {
+      const saleId = `00000000-0000-4000-a000-${String(s).padStart(12, '0')}`;
+      const items = [];
+      for (let l = 0; l < 5; l++) {
+        const prodIdx = (s * 5 + l) % 10_000;
+        const prodId = `00000000-0000-4000-8000-${String(prodIdx).padStart(12, '0')}`;
+        items.push({
+          id: `00000000-0000-4000-b000-${String(s * 5 + l).padStart(12, '0')}`,
+          saleId,
+          productId: prodId,
+          skuSnapshot: `SKU-${prodIdx}`,
+          nameSnapshot: `Product ${prodIdx}`,
+          quantityScaled: 1000,
+          unitPrice,
+          unitCost,
+          discountAmount: minor(0),
+          taxAmount: minor(0),
+          taxRateBps: 0,
+          lineSubtotal: unitPrice,
+          lineTotal: unitPrice,
+          costTotal: unitCost,
+        });
+        snap.stockMovements.push({
+          id: `00000000-0000-4000-c000-${String(s * 5 + l).padStart(12, '0')}`,
+          productId: prodId,
+          warehouseId: setup.warehouse.id,
+          movementType: 'sale_issue',
+          quantityScaled: -1000,
+          unitCost,
+          referenceType: 'sale',
+          referenceId: saleId,
+          createdBy: setup.owner.id,
+          createdAt: '2026-12-31T01:00:00Z',
+        });
+      }
+      snap.sales.push({
+        id: saleId,
+        businessId: setup.business.id,
+        receiptNo: `R-${String(s + 1).padStart(6, '0')}`,
+        branchId: setup.branch.id,
+        registerId: setup.register.id,
+        cashierId: setup.owner.id,
+        status: 'completed',
+        currency: 'LKR',
+        subtotal: minor(5 * 15_000),
+        discountTotal: minor(0),
+        taxTotal: minor(0),
+        grandTotal: minor(5 * 15_000),
+        paidVerifiedTotal: minor(5 * 15_000),
+        pendingPaymentTotal: minor(0),
+        balanceDue: minor(0),
+        items,
+        payments: [
+          {
+            id: `00000000-0000-4000-d000-${String(s).padStart(12, '0')}`,
+            saleId,
+            paymentTransactionId: `ptx-${s}`,
+            method: 'cash',
+            amount: minor(5 * 15_000),
+            changeGiven: minor(0),
+            state: 'VERIFIED',
+            offlineTerminalApproval: false,
+          },
+        ],
+        createdAt: '2026-12-31T01:00:00Z',
+      });
+    }
+    const jeSalesId = generateUuid();
+    snap.journalEntries.push({
+      id: jeSalesId,
+      businessId: setup.business.id,
+      entryNo: 'JE-SALES-50K',
+      sourceType: 'sale',
+      sourceId: setup.register.id,
+      description: 'Batch 50k sale lines',
+      status: 'posted',
+      postingDate: '2026-12-31',
+      createdBy: setup.owner.id,
+      createdAt: '2026-12-31T01:00:00Z',
+      lines: [
+        { id: generateUuid(), journalEntryId: jeSalesId, accountId: accId('1000'), accountCode: '1000', debit: minor(50_000 * 15_000), credit: minor(0), currency: 'LKR' },
+        { id: generateUuid(), journalEntryId: jeSalesId, accountId: accId('4000'), accountCode: '4000', debit: minor(0), credit: minor(50_000 * 15_000), currency: 'LKR' },
+        { id: generateUuid(), journalEntryId: jeSalesId, accountId: accId('5000'), accountCode: '5000', debit: minor(50_000 * 10_000), credit: minor(0), currency: 'LKR' },
+        { id: generateUuid(), journalEntryId: jeSalesId, accountId: accId('1200'), accountCode: '1200', debit: minor(0), credit: minor(50_000 * 10_000), currency: 'LKR' },
+      ],
+    });
+
+    const envelope = await createBackupEnvelope(snap, {
+      schemaVersion: 1,
+      businessId: setup.business.id,
+      deviceId: setup.device.id,
+    });
+    await repo.restoreBackup(envelope);
+
+    const t0 = Date.now();
+    const salesReport = repo.getSalesAnalytics(setup.owner.id);
+    const valuation = repo.getInventoryValuationReport(setup.owner.id);
+    const tb = repo.getTrialBalance();
+    const pnl = repo.getProfitAndLoss();
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(repo.getSnapshot().products.length, 10_000);
+    assert.equal(salesReport.saleCount, 10_000);
+    assert.equal(salesReport.netSales, pnl.revenue);
+    assert.equal(salesReport.cogsTotal, pnl.cogs);
+    assert.equal(tb.isBalanced, true);
+    assert.equal(valuation.totalValue, tb.rows.find((r) => r.accountCode === '1200')!.netDebit);
+    assert.ok(elapsedMs < 5000, `Expected <5000ms, got ${elapsedMs}ms`);
+  });
+
+  it('rolls back failed migrations cleanly and preserves prior committed state', async () => {
+    let applied: AppliedMigrationRow[] = [];
+    let snapshot: AppliedMigrationRow[] = [];
+
+    const db: SqlDatabaseAdapter = {
+      async execAsync(sql) {
+        if (sql.includes('FAIL_MIGRATION')) {
+          throw new Error('Simulated SQLite syntax/constraint failure');
+        }
+      },
+      async runAsync(sql, params = []) {
+        if (sql.includes('INSERT INTO database_migrations')) {
+          applied.push({
+            version: params[0] as number,
+            name: params[1] as string,
+            checksum: params[2] as string,
+            applied_at: params[3] as string,
+          });
+          return { changes: 1 };
+        }
+        return { changes: 0 };
+      },
+      async getFirstAsync<T>(sql: string) {
+        if (sql.includes('PRAGMA integrity_check')) {
+          return { integrity_check: 'ok' } as T;
+        }
+        return null;
+      },
+      async getAllAsync<T>() {
+        return [...applied] as T[];
+      },
+      async withTransactionAsync<T>(fn: () => Promise<T>) {
+        snapshot = [...applied];
+        try {
+          return await fn();
+        } catch (err) {
+          applied = snapshot;
+          throw err;
+        }
+      },
+    };
+
+    const migrations = [
+      { version: 1, name: 'init', checksum: 'c1', sql: 'CREATE TABLE t1 (id TEXT);' },
+      { version: 2, name: 'broken', checksum: 'c2', sql: 'FAIL_MIGRATION;' },
+    ];
+    await assert.rejects(() => runMigrations(db, { migrations }));
+    assert.equal(applied.length, 1);
+    assert.equal(applied[0]!.version, 1);
+    assert.equal(await runIntegrityCheck(db), true);
+  });
+
+  it('recovers cleanly from mid-transaction errors and corrupt backup restores', async () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Crash Safe Store',
+      mode: 'retail',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'CS',
+      registerName: 'R1',
+      deviceName: 'Phone',
+      platform: 'android',
+    });
+    const prod = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'SAFE-1',
+      name: 'Safe Item',
+      costPrice: parseMoney('500.00'),
+      basePrice: parseMoney('800.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: prod.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 5000,
+      unitCost: parseMoney('500.00'),
+    });
+
+    const beforeSnap = repo.getSnapshot();
+    // Mid-transaction failure on second line must roll back stock & sales completely
+    assert.throws(() =>
+      repo.completeSale({
+        cashierId: setup.owner.id,
+        registerId: setup.register.id,
+        warehouseId: setup.warehouse.id,
+        lines: [
+          { productId: prod.id, quantityScaled: 2000 },
+          { productId: 'non-existent-id', quantityScaled: 1000 },
+        ],
+        payments: [{ method: 'cash', amount: parseMoney('1600.00'), isVerified: true }],
+      })
+    );
+    assert.equal(repo.getStockBalance(prod.id, setup.warehouse.id), 5000);
+    assert.equal(repo.getSnapshot().sales.length, beforeSnap.sales.length);
+    assert.equal(repo.getSnapshot().journalEntries.length, beforeSnap.journalEntries.length);
+
+    // Corrupt backup restore must roll back to pre-restore state
+    const env = await repo.exportBackup();
+    env.manifest.checksumSha256 = '0'.repeat(64);
+    await assert.rejects(() => repo.restoreBackup(env));
+    assert.equal(repo.getSnapshot().products.length, 1);
+    assert.equal(repo.getStockBalance(prod.id, setup.warehouse.id), 5000);
   });
 });
