@@ -3221,6 +3221,110 @@ describe('M11.1 — Authoritative Analytics & Reporting Query Layer', () => {
   });
 });
 
+describe('M11.2 — Inventory Valuation, Movement, Reorder Alert & Outstanding Balances Reports', () => {
+  it('reconciles valuation to GL 1200, flags reorder deficits, nets movements, and reconciles AR/AP to GL 1100 & 2000', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Colombo Ops Hub',
+      mode: 'retail',
+      language: 'en',
+      taxMode: 'none',
+      allowCreditSales: true,
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'CO',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const lowItem = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'LOW-1',
+      name: 'Printer Paper 80mm',
+      costPrice: parseMoney('250.00'),
+      basePrice: parseMoney('400.00'),
+      reorderPointScaled: 5000, // reorder at <= 5 rolls
+    });
+    const okItem = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'OK-1',
+      name: 'Barcode Labels',
+      costPrice: parseMoney('500.00'),
+      basePrice: parseMoney('800.00'),
+      reorderPointScaled: 2000,
+    });
+    const svcItem = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'SVC-1',
+      name: 'Installation',
+      costPrice: minor(0),
+      basePrice: parseMoney('1500.00'),
+      trackingType: 'service',
+      reorderPointScaled: 1000, // ignored for service items
+    });
+
+    const supplier = repo.createSupplier({ name: 'Paper Mills LK', paymentTermsDays: 15 });
+    const customer = repo.createCustomer({
+      name: 'Kandy Cafe',
+      creditLimit: parseMoney('20000.00'),
+    });
+
+    // Receive 6 rolls @ 250 = 1,500 and 10 label packs @ 500 = 5,000 -> total AP = 6,500
+    repo.receiveGoods({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      warehouseId: setup.warehouse.id,
+      receivedAt: '2026-12-01T00:00:00Z', // due 2026-12-16
+      lines: [
+        { productId: lowItem.id, quantityScaled: 6000, unitCost: parseMoney('250.00') },
+        { productId: okItem.id, quantityScaled: 10000, unitCost: parseMoney('500.00') },
+      ],
+    });
+
+    // Sell 3 rolls on credit (3 * 400 = 1,200) -> lowItem drops to 3 (<= reorder 5)
+    repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      customerId: customer.id,
+      lines: [
+        { productId: lowItem.id, quantityScaled: 3000 },
+        { productId: svcItem.id, quantityScaled: 1000 },
+      ],
+      payments: [{ method: 'customer_credit', amount: parseMoney('2700.00'), isVerified: false }],
+    });
+
+    // 1. Inventory valuation matches GL 1200 exactly: 3 * 250 + 10 * 500 = 5,750
+    const val = repo.getInventoryValuationReport(setup.owner.id);
+    const tb = repo.getTrialBalance();
+    assert.equal(val.totalValue, parseMoney('5750.00'));
+    assert.equal(val.totalValue, tb.rows.find((r) => r.accountCode === '1200')!.netDebit);
+
+    // 2. Reorder alerts only flag lowItem (deficit 2), not okItem or svcItem
+    const alerts = repo.getReorderAlerts(setup.owner.id);
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0]!.productId, lowItem.id);
+    assert.equal(alerts[0]!.deficitScaled, 2000);
+
+    // 3. Movement report nets to 13 units (16 in - 3 out)
+    const mov = repo.getStockMovementReport(setup.owner.id);
+    assert.equal(mov.inQtyScaled, 16000);
+    assert.equal(mov.outQtyScaled, 3000);
+    assert.equal(mov.netQtyScaled, 13000);
+
+    // 4. Outstanding AR/AP matches GL 1100 (2,700) and GL 2000 (6,500) + flags overdue supplier invoice
+    const out = repo.getOutstandingBalancesReport(setup.owner.id, '2026-12-26');
+    assert.equal(out.totalReceivable, parseMoney('2700.00'));
+    assert.equal(out.totalPayable, parseMoney('6500.00'));
+    assert.equal(out.totalReceivable, tb.rows.find((r) => r.accountCode === '1100')!.netDebit);
+    assert.equal(out.totalPayable, minor(-tb.rows.find((r) => r.accountCode === '2000')!.netDebit));
+    assert.equal(out.suppliers[0]!.overdueInvoiceCount, 1);
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

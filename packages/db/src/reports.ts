@@ -7,7 +7,11 @@
  */
 
 import { minor, type MinorUnits } from '../../core/src/money';
-import type { PaymentMethodType } from '../../core/src/types';
+import type {
+  PaymentMethodType,
+  StockMovement,
+  StockMovementType,
+} from '../../core/src/types';
 import type { PosStateSnapshot } from './repository';
 
 export interface SalesReportFilter {
@@ -344,5 +348,258 @@ export function buildSalesAnalyticsReport(
     byProduct,
     byBranch,
     taxSummary,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// M11.2: Inventory Valuation, Movement, Reorder Alert & Outstanding Balances
+// -----------------------------------------------------------------------------
+
+export interface InventoryValuationRow {
+  productId: string;
+  sku: string;
+  name: string;
+  warehouseId: string;
+  warehouseName: string;
+  quantityScaled: number;
+  avgUnitCost: MinorUnits;
+  totalValue: MinorUnits;
+}
+
+export interface InventoryValuationReport {
+  warehouseId?: string;
+  totalUnitsScaled: number;
+  totalValue: MinorUnits;
+  rows: InventoryValuationRow[];
+}
+
+export function buildInventoryValuationReport(
+  snapshot: PosStateSnapshot,
+  warehouseId?: string
+): InventoryValuationReport {
+  const productById = new Map(snapshot.products.map((p) => [p.id, p]));
+  const warehouseById = new Map(snapshot.warehouses.map((w) => [w.id, w]));
+
+  const rows: InventoryValuationRow[] = [];
+  let totalUnitsScaled = 0;
+  let totalValue = 0n;
+
+  for (const bal of snapshot.stockBalances) {
+    if (warehouseId && bal.warehouseId !== warehouseId) continue;
+    if (bal.quantityScaled === 0) continue;
+    const prod = productById.get(bal.productId);
+    if (!prod || prod.trackingType === 'service') continue;
+    const wh = warehouseById.get(bal.warehouseId);
+
+    const rowValue =
+      (BigInt(bal.quantityScaled) * BigInt(bal.avgUnitCost) + 500n) / 1000n;
+    totalUnitsScaled += bal.quantityScaled;
+    totalValue += rowValue;
+
+    rows.push({
+      productId: prod.id,
+      sku: prod.sku,
+      name: prod.name,
+      warehouseId: bal.warehouseId,
+      warehouseName: wh?.name ?? bal.warehouseId,
+      quantityScaled: bal.quantityScaled,
+      avgUnitCost: bal.avgUnitCost,
+      totalValue: minor(Number(rowValue)),
+    });
+  }
+
+  rows.sort((a, b) => b.totalValue - a.totalValue);
+
+  return {
+    warehouseId,
+    totalUnitsScaled,
+    totalValue: minor(Number(totalValue)),
+    rows,
+  };
+}
+
+export interface ReorderAlertRow {
+  productId: string;
+  sku: string;
+  name: string;
+  availableQtyScaled: number;
+  reorderPointScaled: number;
+  deficitScaled: number;
+}
+
+export function buildReorderAlertReport(
+  snapshot: PosStateSnapshot,
+  warehouseId?: string
+): ReorderAlertRow[] {
+  const alerts: ReorderAlertRow[] = [];
+
+  for (const prod of snapshot.products) {
+    if (!prod.isActive || prod.trackingType === 'service') continue;
+    if (prod.reorderPointScaled <= 0) continue;
+
+    let availableQtyScaled = 0;
+    for (const bal of snapshot.stockBalances) {
+      if (bal.productId !== prod.id) continue;
+      if (warehouseId && bal.warehouseId !== warehouseId) continue;
+      availableQtyScaled += bal.quantityScaled - bal.reservedQuantityScaled;
+    }
+
+    if (availableQtyScaled <= prod.reorderPointScaled) {
+      alerts.push({
+        productId: prod.id,
+        sku: prod.sku,
+        name: prod.name,
+        availableQtyScaled,
+        reorderPointScaled: prod.reorderPointScaled,
+        deficitScaled: prod.reorderPointScaled - availableQtyScaled,
+      });
+    }
+  }
+
+  return alerts.sort((a, b) => b.deficitScaled - a.deficitScaled);
+}
+
+export interface StockMovementFilter {
+  fromDate?: string;
+  toDate?: string;
+  productId?: string;
+  warehouseId?: string;
+  movementType?: StockMovementType;
+}
+
+export interface StockMovementReport {
+  inQtyScaled: number;
+  outQtyScaled: number;
+  netQtyScaled: number;
+  movements: StockMovement[];
+}
+
+export function buildStockMovementReport(
+  snapshot: PosStateSnapshot,
+  filter: StockMovementFilter = {}
+): StockMovementReport {
+  const movements = snapshot.stockMovements.filter((m) => {
+    if (filter.productId && m.productId !== filter.productId) return false;
+    if (filter.warehouseId && m.warehouseId !== filter.warehouseId) return false;
+    if (filter.movementType && m.movementType !== filter.movementType) return false;
+    const day = m.createdAt.slice(0, 10);
+    if (filter.fromDate && day < filter.fromDate) return false;
+    if (filter.toDate && day > filter.toDate) return false;
+    return true;
+  });
+
+  let inQtyScaled = 0;
+  let outQtyScaled = 0;
+  for (const m of movements) {
+    if (m.quantityScaled >= 0) inQtyScaled += m.quantityScaled;
+    else outQtyScaled += Math.abs(m.quantityScaled);
+  }
+
+  return {
+    inQtyScaled,
+    outQtyScaled,
+    netQtyScaled: inQtyScaled - outQtyScaled,
+    movements: movements.map((m) => ({ ...m })),
+  };
+}
+
+export interface CustomerOutstandingRow {
+  customerId: string;
+  name: string;
+  phone?: string;
+  creditLimit: MinorUnits;
+  balanceDue: MinorUnits;
+}
+
+export interface SupplierOutstandingRow {
+  supplierId: string;
+  name: string;
+  openInvoiceCount: number;
+  overdueInvoiceCount: number;
+  balanceDue: MinorUnits;
+}
+
+export interface OutstandingBalancesReport {
+  asOfDate: string;
+  totalReceivable: MinorUnits;
+  totalPayable: MinorUnits;
+  customers: CustomerOutstandingRow[];
+  suppliers: SupplierOutstandingRow[];
+}
+
+export function buildOutstandingBalancesReport(
+  snapshot: PosStateSnapshot,
+  asOfDate: string = new Date().toISOString().slice(0, 10)
+): OutstandingBalancesReport {
+  const customerBalMap = new Map<string, bigint>();
+  for (const entry of snapshot.customerLedger) {
+    const prev = customerBalMap.get(entry.customerId) ?? 0n;
+    customerBalMap.set(
+      entry.customerId,
+      prev + BigInt(entry.debit) - BigInt(entry.credit)
+    );
+  }
+
+  let totalReceivable = 0n;
+  const customers: CustomerOutstandingRow[] = [];
+  for (const cust of snapshot.customers) {
+    const bal = customerBalMap.get(cust.id) ?? 0n;
+    if (bal > 0n) {
+      totalReceivable += bal;
+      customers.push({
+        customerId: cust.id,
+        name: cust.name,
+        phone: cust.phone,
+        creditLimit: cust.creditLimit,
+        balanceDue: minor(Number(bal)),
+      });
+    }
+  }
+  customers.sort((a, b) => b.balanceDue - a.balanceDue);
+
+  let totalPayable = 0n;
+  const suppliers: SupplierOutstandingRow[] = [];
+  for (const sup of snapshot.suppliers) {
+    let bal = 0n;
+    let openInvoiceCount = 0;
+    let overdueInvoiceCount = 0;
+
+    for (const inv of snapshot.supplierInvoices) {
+      if (
+        inv.supplierId !== sup.id ||
+        inv.status === 'paid' ||
+        inv.status === 'cancelled'
+      ) {
+        continue;
+      }
+      const open = BigInt(inv.totalAmount) - BigInt(inv.paidAmount);
+      if (open > 0n) {
+        bal += open;
+        openInvoiceCount += 1;
+        if (inv.dueDate < asOfDate) {
+          overdueInvoiceCount += 1;
+        }
+      }
+    }
+
+    if (bal > 0n) {
+      totalPayable += bal;
+      suppliers.push({
+        supplierId: sup.id,
+        name: sup.name,
+        openInvoiceCount,
+        overdueInvoiceCount,
+        balanceDue: minor(Number(bal)),
+      });
+    }
+  }
+  suppliers.sort((a, b) => b.balanceDue - a.balanceDue);
+
+  return {
+    asOfDate,
+    totalReceivable: minor(Number(totalReceivable)),
+    totalPayable: minor(Number(totalPayable)),
+    customers,
+    suppliers,
   };
 }

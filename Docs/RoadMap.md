@@ -201,7 +201,7 @@ flowchart LR
 **Goal:** Authoritative reporting reconciled to the ledger plus durable export, backup, and migration UX.
 
 - [x] **M11.1** Implement authoritative analytics/reporting query layer (`packages/db/src/reports.ts` — `buildSalesAnalyticsReport`, `getSalesAnalytics`: daily/gross/net sales, by payment type, cashier, product, branch, tax summary, excluding voided sales & reconciling with GL P&L).
-- [ ] **M11.2** Implement Inventory Valuation, Movement, Reorder Alert, and Customer/Supplier Outstanding Balance reports.
+- [x] **M11.2** Implement Inventory Valuation, Movement, Reorder Alert, and Customer/Supplier Outstanding Balance reports (`buildInventoryValuationReport`, `buildReorderAlertReport`, `buildStockMovementReport`, `buildOutstandingBalancesReport` + RBAC-guarded repository methods).
 - [ ] **M11.3** Implement Summary Snapshot builder (`daily_sales_summaries`, `product_sales_summaries`, `cashier_sales_summaries`, `inventory_valuation_snapshots`) verified against raw ledger.
 - [ ] **M11.4** Implement CSV, XLSX, and PDF export generators (platform-agnostic formatters + Expo file sharing hook).
 - [ ] **M11.5** Implement scheduled local backup trigger, storage-capacity warnings, encrypted export/import wizard, and backup integrity verification UI.
@@ -236,5 +236,5 @@ flowchart LR
 | M8 | Purchasing & Supplier Management | Complete & Tested (Device render pending `npm install`) |
 | M9 | CRM, Loyalty & Workforce | Complete & Tested (Device render pending `npm install`) |
 | M10 | Industry-Specific Business Modes | Complete & Tested (All 8 modes verified in 40-test suite) |
-| M11 | Reporting, Exports & Advanced Offline Ops | In Progress (M11.1 complete & tested) |
+| M11 | Reporting, Exports & Advanced Offline Ops | In Progress (M11.1–M11.2 complete & tested) |
 | M12 | Production Hardening, Sync Readiness & Release | Pending (`[!]` hardware/security/store gates) |

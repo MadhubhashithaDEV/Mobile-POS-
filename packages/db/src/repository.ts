@@ -144,9 +144,18 @@ import {
 } from './accounting';
 import { createBackupEnvelope, verifyAndExtractBackup, type BackupCryptoAdapter, type BackupEnvelope } from './backup';
 import {
+  buildInventoryValuationReport,
+  buildOutstandingBalancesReport,
+  buildReorderAlertReport,
   buildSalesAnalyticsReport,
+  buildStockMovementReport,
+  type InventoryValuationReport,
+  type OutstandingBalancesReport,
+  type ReorderAlertRow,
   type SalesAnalyticsReport,
   type SalesReportFilter,
+  type StockMovementFilter,
+  type StockMovementReport,
 } from './reports';
 import { MIGRATIONS } from './schema';
 
@@ -5833,6 +5842,39 @@ export class PosRepository {
     const actor = this.requireUser(actorId);
     assertPermission(actor, 'reports.view');
     return buildSalesAnalyticsReport(this.state, filter);
+  }
+
+  getInventoryValuationReport(
+    actorId: string,
+    warehouseId?: string
+  ): InventoryValuationReport {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'reports.view');
+    return buildInventoryValuationReport(this.state, warehouseId);
+  }
+
+  getReorderAlerts(actorId: string, warehouseId?: string): ReorderAlertRow[] {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'reports.view');
+    return buildReorderAlertReport(this.state, warehouseId);
+  }
+
+  getStockMovementReport(
+    actorId: string,
+    filter?: StockMovementFilter
+  ): StockMovementReport {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'reports.view');
+    return buildStockMovementReport(this.state, filter);
+  }
+
+  getOutstandingBalancesReport(
+    actorId: string,
+    asOfDate?: string
+  ): OutstandingBalancesReport {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'reports.view');
+    return buildOutstandingBalancesReport(this.state, asOfDate);
   }
 
   // ---------------------------------------------------------------------------
