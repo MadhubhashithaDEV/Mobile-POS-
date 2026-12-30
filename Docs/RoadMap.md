@@ -205,7 +205,7 @@ flowchart LR
 - [x] **M11.3** Implement Summary Snapshot builder (`buildSummarySnapshotsForDate`, `verifySnapshotsAgainstLedger`, `rebuildSummarySnapshots`, `verifySummarySnapshots` for `daily_sales_summaries`, `product_sales_summaries`, `cashier_sales_summaries`, `inventory_valuation_snapshots`).
 - [x] **M11.4** Implement CSV, XLSX, and PDF export generators (`packages/db/src/exports.ts` — RFC 4180 UTF-8 BOM CSV, SpreadsheetML XML, PDF 1.4 with xref offsets, `ExportFileWriter` hook, RBAC `exportReport`).
 - [x] **M11.5** Implement scheduled local backup trigger, storage-capacity warnings, encrypted export/import wizard, and backup integrity verification UI.
-- [ ] **M11.6** Build Reports dashboard UI screens and reconciliation tests.
+- [x] **M11.6** Build Reports dashboard UI screens and reconciliation tests.
 
 ---
 
@@ -236,5 +236,5 @@ flowchart LR
 | M8 | Purchasing & Supplier Management | Complete & Tested (Device render pending `npm install`) |
 | M9 | CRM, Loyalty & Workforce | Complete & Tested (Device render pending `npm install`) |
 | M10 | Industry-Specific Business Modes | Complete & Tested (All 8 modes verified in 40-test suite) |
-| M11 | Reporting, Exports & Advanced Offline Ops | In Progress (M11.1–M11.5 complete & tested) |
+| M11 | Reporting, Exports & Advanced Offline Ops | Complete & Tested (M11.1–M11.6) |
 | M12 | Production Hardening, Sync Readiness & Release | Pending (`[!]` hardware/security/store gates) |

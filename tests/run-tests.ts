@@ -3642,3 +3642,126 @@ describe('M5 & M6.4 — Printing, ESC/POS, raster detection & LANKAQR mock', () 
     assert.equal((await lqr.verifyPayment(sale.receiptNo)).state, 'VERIFIED');
   });
 });
+
+describe('M11.6 — Reports Dashboard & Full Ledger Reconciliation', () => {
+  it('reconciles sales, tax, COGS, inventory valuation, AR/AP, snapshots, and trial balance across mixed transactions', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Kandy Super',
+      mode: 'supermarket',
+      language: 'en',
+      taxMode: 'exclusive',
+      allowCreditSales: true,
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Kandy',
+      branchCode: 'KDY',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const taxRate = repo.createTaxRule('VAT 10%', 'VAT10', 1000);
+    const prod = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'RICE-5KG',
+      name: 'Samba Rice 5kg',
+      costPrice: parseMoney('1000.00'),
+      basePrice: parseMoney('1500.00'),
+      taxId: taxRate.id,
+      reorderPointScaled: 5000,
+    });
+
+    const supplier = repo.createSupplier({
+      name: 'Millers Ltd',
+      paymentTermsDays: 30,
+    });
+    const po = repo.createPurchaseOrder({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      lines: [{ productId: prod.id, orderedQtyScaled: 10000, unitCost: parseMoney('1000.00') }],
+    });
+    repo.approvePurchaseOrder(setup.owner.id, po.id);
+    repo.receiveGoods({
+      actorId: setup.owner.id,
+      supplierId: supplier.id,
+      warehouseId: setup.warehouse.id,
+      purchaseOrderId: po.id,
+      lines: [{ productId: prod.id, quantityScaled: 10000, unitCost: parseMoney('1000.00') }],
+    });
+
+    const customer = repo.createCustomer({
+      name: 'Nimal Perera',
+      phone: '0771234567',
+      creditLimit: parseMoney('20000.00'),
+    });
+
+    // 1. Cash sale: 2 units -> 3000 net + 300 tax = 3300
+    const sale1 = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      lines: [{ productId: prod.id, quantityScaled: 2000 }],
+      payments: [{ method: 'cash', amount: parseMoney('3300.00'), isVerified: true }],
+    });
+
+    // 2. Split credit sale: 3 units -> 4500 net + 450 tax = 4950 (950 cash + 4000 customer_credit AR)
+    repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      customerId: customer.id,
+      lines: [{ productId: prod.id, quantityScaled: 3000 }],
+      payments: [
+        { method: 'cash', amount: parseMoney('950.00'), isVerified: true },
+        { method: 'customer_credit', amount: parseMoney('4000.00'), isVerified: true },
+      ],
+    });
+
+    // 3. Voided sale: must be excluded from analytics & GL
+    const voidTarget = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      lines: [{ productId: prod.id, quantityScaled: 1000 }],
+      payments: [{ method: 'cash', amount: parseMoney('1650.00'), isVerified: true }],
+    });
+    repo.voidSale({ actorId: setup.owner.id, saleId: voidTarget.id, reason: 'Customer cancelled' });
+
+    // 4. Partial refund on sale1: 1 unit returned to stock
+    repo.processRefund({
+      actorId: setup.owner.id,
+      saleId: sale1.id,
+      warehouseId: setup.warehouse.id,
+      reason: 'Damaged bag',
+      refundMethod: 'cash',
+      items: [{ saleItemId: sale1.items[0]!.id, quantityScaled: 1000, restock: true }],
+    });
+
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const salesReport = repo.getSalesAnalytics(setup.owner.id);
+    const valuationReport = repo.getInventoryValuationReport(setup.owner.id);
+    const outstandingReport = repo.getOutstandingBalancesReport(setup.owner.id, todayIso);
+    const tb = repo.getTrialBalance();
+    const pnl = repo.getProfitAndLoss();
+
+    assert.equal(tb.isBalanced, true);
+    const gl = (code: string) => tb.rows.find((r) => r.accountCode === code)!;
+
+    assert.equal(salesReport.netSales, pnl.revenue);
+    assert.equal(salesReport.cogsTotal, pnl.cogs);
+    assert.equal(salesReport.grossProfit, pnl.grossProfit);
+    assert.equal(valuationReport.totalValue, gl('1200').netDebit);
+    assert.equal(outstandingReport.totalReceivable, gl('1100').netDebit);
+    assert.equal(outstandingReport.totalPayable, -gl('2000').netDebit);
+
+    repo.rebuildSummarySnapshots(setup.owner.id, todayIso);
+    const reconciliation = repo.verifySummarySnapshots(setup.owner.id, todayIso);
+    assert.equal(reconciliation.isReconciled, true);
+    assert.equal(reconciliation.discrepancies.length, 0);
+
+    const csvExport = repo.exportReport(setup.owner.id, 'sales_analytics', 'csv');
+    assert.ok(csvExport.bytes.length > 0);
+  });
+});
