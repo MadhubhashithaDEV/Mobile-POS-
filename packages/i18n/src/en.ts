@@ -134,6 +134,12 @@ export const en = {
   'emp.activate': 'Activate',
   'emp.deactivate': 'Deactivate',
   'emp.noEmployees': 'No employees found.',
+  'bak.title': 'Backup & Storage',
+  'bak.passphrase': 'Encryption Passphrase (optional)',
+  'bak.createNow': 'Create Local Backup',
+  'bak.verifyLast': 'Verify Last Backup',
+  'bak.restoreLast': 'Restore Last Backup',
+  'bak.noneYet': 'No local backup created in this session yet.',
 } as const;
 
 export type TranslationKey = keyof typeof en;

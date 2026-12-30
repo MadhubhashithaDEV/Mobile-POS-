@@ -136,4 +136,10 @@ export const si: Record<TranslationKey, string> = {
   'emp.activate': 'සක්‍රිය කරන්න',
   'emp.deactivate': 'අක්‍රිය කරන්න',
   'emp.noEmployees': 'සේවකයින් නොමැත.',
+  'bak.title': 'උපස්ථ සහ ගබඩාව',
+  'bak.passphrase': 'සංකේතාංකන මුරපදය (විකල්ප)',
+  'bak.createNow': 'දේශීය උපස්ථයක් සාදන්න',
+  'bak.verifyLast': 'අවසන් උපස්ථය සත්‍යාපනය කරන්න',
+  'bak.restoreLast': 'අවසන් උපස්ථය ප්‍රතිසාධනය කරන්න',
+  'bak.noneYet': 'මෙම සැසියේදී තවම උපස්ථයක් සාදා නැත.',
 };

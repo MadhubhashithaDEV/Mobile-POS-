@@ -136,4 +136,10 @@ export const ta: Record<TranslationKey, string> = {
   'emp.activate': 'செயல்படுத்து',
   'emp.deactivate': 'முடக்கு',
   'emp.noEmployees': 'ஊழியர்கள் இல்லை.',
+  'bak.title': 'காப்புப்பிரதி & சேமிப்பு',
+  'bak.passphrase': 'குறியாக்க கடவுச்சொல் (விருப்பம்)',
+  'bak.createNow': 'உள்ளூர் காப்புப்பிரதி உருவாக்கு',
+  'bak.verifyLast': 'கடைசி காப்புப்பிரதியைச் சரிபார்',
+  'bak.restoreLast': 'கடைசி காப்புப்பிரதியை மீட்டெடு',
+  'bak.noneYet': 'இந்த அமர்வில் இன்னும் காப்புப்பிரதி உருவாக்கப்படவில்லை.',
 };

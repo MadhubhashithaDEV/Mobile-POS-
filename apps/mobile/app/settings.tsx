@@ -1,43 +1,171 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import {
+  createPassphraseBackupCrypto,
+  evaluateStorageHealth,
+  type BackupEnvelope,
+} from '../../../packages/db/src/backup';
 import { SUPPORTED_LOCALES } from '../../../packages/i18n/src';
-import { RADII, SPACING, TYPOGRAPHY } from '../../../packages/ui/src/tokens';
+import { SPACING, TYPOGRAPHY } from '../../../packages/ui/src/tokens';
 import { PosButton } from '../src/components/PosButton';
+import { PosCard, PosInput, StatusBadge } from '../src/components/PosPrimitives';
 import { useApp } from '../src/context/AppContext';
 
 export default function SettingsScreen(): React.ReactElement {
-  const { locale, setLocale, themeMode, setThemeMode, colors } = useApp();
+  const { repo, locale, setLocale, themeMode, setThemeMode, colors, tr, bumpVersion } = useApp();
+  const snap = repo.getSnapshot();
+
+  const [passphrase, setPassphrase] = useState('');
+  const [lastEnvelope, setLastEnvelope] = useState<BackupEnvelope | null>(null);
+  const [backupMessage, setBackupMessage] = useState('');
+
+  const estimatedBytes = JSON.stringify(snap).length;
+  // Placeholder 256 MB available until expo-file-system freeDiskStorageAsync is wired in native build
+  const storageHealth = evaluateStorageHealth(256 * 1024 * 1024, estimatedBytes);
+  const storageTone =
+    storageHealth.status === 'ok'
+      ? 'success'
+      : storageHealth.status === 'low'
+        ? 'warning'
+        : 'danger';
+
+  const handleCreateBackup = async (): Promise<void> => {
+    try {
+      const crypto = passphrase.trim() ? createPassphraseBackupCrypto(passphrase) : undefined;
+      const envelope = await repo.exportBackup(crypto);
+      setLastEnvelope(envelope);
+      setBackupMessage(
+        `Backup created (${envelope.manifest.encrypted ? 'encrypted' : 'plain'}, SHA-256: ${envelope.manifest.checksumSha256.slice(0, 12)}...)`
+      );
+      bumpVersion();
+    } catch (e) {
+      setBackupMessage(e instanceof Error ? e.message : tr('common.error'));
+    }
+  };
+
+  const handleVerifyBackup = async (): Promise<void> => {
+    if (!lastEnvelope) return;
+    const crypto = passphrase.trim() ? createPassphraseBackupCrypto(passphrase) : undefined;
+    const res = await repo.verifyBackupEnvelope(lastEnvelope, crypto);
+    setBackupMessage(res.valid ? 'Backup checksum & payload verified OK.' : `Verify failed: ${res.error}`);
+  };
+
+  const handleRestoreBackup = async (): Promise<void> => {
+    if (!lastEnvelope) return;
+    try {
+      const crypto = passphrase.trim() ? createPassphraseBackupCrypto(passphrase) : undefined;
+      await repo.restoreBackup(lastEnvelope, crypto);
+      setBackupMessage('Backup restored cleanly.');
+      bumpVersion();
+    } catch (e) {
+      setBackupMessage(e instanceof Error ? e.message : tr('common.error'));
+    }
+  };
 
   return (
-    <ScrollView style={{ backgroundColor: colors.background }} contentContainerStyle={styles.content}>
-      <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-        <Text style={[styles.title, { color: colors.textPrimary }]}>Language (EN / SI / TA)</Text>
-        {SUPPORTED_LOCALES.map((item) => (
-          <PosButton
-            key={item.code}
-            label={`${item.label}${locale === item.code ? ' ✓' : ''}`}
-            variant={locale === item.code ? 'primary' : 'secondary'}
-            onPress={() => setLocale(item.code)}
-            theme={themeMode}
-          />
-        ))}
-      </View>
+    <SafeAreaView edges={['bottom']} style={[styles.safe, { backgroundColor: colors.background }]}>
+      <ScrollView contentContainerStyle={styles.content}>
+        <View style={styles.maxWidthWrap}>
+          <PosCard colors={colors} style={styles.card}>
+            <Text style={[styles.title, { color: colors.textPrimary }]}>Language (EN / SI / TA)</Text>
+            {SUPPORTED_LOCALES.map((item) => (
+              <PosButton
+                key={item.code}
+                label={`${item.label}${locale === item.code ? ' (Active)' : ''}`}
+                variant={locale === item.code ? 'primary' : 'secondary'}
+                onPress={() => setLocale(item.code)}
+                theme={themeMode}
+              />
+            ))}
+          </PosCard>
 
-      <View style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-        <Text style={[styles.title, { color: colors.textPrimary }]}>Appearance</Text>
-        <PosButton
-          label={`Switch to ${themeMode === 'light' ? 'Dark' : 'Light'} Mode`}
-          variant="secondary"
-          onPress={() => setThemeMode(themeMode === 'light' ? 'dark' : 'light')}
-          theme={themeMode}
-        />
-      </View>
-    </ScrollView>
+          <PosCard colors={colors} style={styles.card}>
+            <Text style={[styles.title, { color: colors.textPrimary }]}>Appearance</Text>
+            <PosButton
+              label={`Switch to ${themeMode === 'light' ? 'Dark' : 'Light'} Mode`}
+              variant="secondary"
+              onPress={() => setThemeMode(themeMode === 'light' ? 'dark' : 'light')}
+              theme={themeMode}
+            />
+          </PosCard>
+
+          <PosCard colors={colors} style={styles.card}>
+            <View style={styles.rowBetween}>
+              <Text style={[styles.title, { color: colors.textPrimary }]}>{tr('bak.title')}</Text>
+              <StatusBadge
+                label={storageHealth.status.toUpperCase()}
+                tone={storageTone}
+                colors={colors}
+              />
+            </View>
+            <Text style={[styles.meta, { color: colors.textSecondary }]}>
+              {storageHealth.message} · Snapshots: {snap.backupHistory.length}
+            </Text>
+
+            <PosInput
+              label={tr('bak.passphrase')}
+              value={passphrase}
+              onChangeText={setPassphrase}
+              placeholder="Min 4 chars for AES-style encryption"
+              colors={colors}
+            />
+
+            <PosButton
+              label={tr('bak.createNow')}
+              onPress={() => {
+                void handleCreateBackup();
+              }}
+              theme={themeMode}
+            />
+
+            {lastEnvelope ? (
+              <View style={styles.wrapRow}>
+                <PosButton
+                  label={tr('bak.verifyLast')}
+                  variant="secondary"
+                  onPress={() => {
+                    void handleVerifyBackup();
+                  }}
+                  theme={themeMode}
+                />
+                <PosButton
+                  label={tr('bak.restoreLast')}
+                  variant="danger"
+                  onPress={() => {
+                    void handleRestoreBackup();
+                  }}
+                  theme={themeMode}
+                />
+              </View>
+            ) : (
+              <Text style={[styles.meta, { color: colors.textSecondary }]}>
+                {tr('bak.noneYet')}
+              </Text>
+            )}
+
+            {backupMessage ? (
+              <Text style={[styles.meta, { color: colors.textPrimary }]}>{backupMessage}</Text>
+            ) : null}
+          </PosCard>
+        </View>
+      </ScrollView>
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  content: { padding: SPACING.lg, gap: SPACING.md },
-  card: { padding: SPACING.lg, borderRadius: RADII.md, borderWidth: 1, gap: SPACING.sm },
+  safe: { flex: 1 },
+  content: { padding: SPACING.lg, paddingBottom: SPACING.xxxl },
+  maxWidthWrap: { width: '100%', maxWidth: 840, alignSelf: 'center', gap: SPACING.md },
+  card: { gap: SPACING.sm },
+  rowBetween: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: SPACING.md,
+  },
+  wrapRow: { flexDirection: 'row', flexWrap: 'wrap', gap: SPACING.sm },
   title: { fontSize: TYPOGRAPHY.size.lg, fontWeight: '700' },
+  meta: { fontSize: TYPOGRAPHY.size.sm },
 });

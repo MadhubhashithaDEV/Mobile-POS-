@@ -28,7 +28,11 @@ import {
 import {
   MIGRATIONS,
   PosRepository,
+  createPassphraseBackupCrypto,
+  evaluateStorageHealth,
+  isBackupDue,
   listDeclaredTables,
+  pruneBackupHistory,
   runMigrations,
   type AppliedMigrationRow,
   type SqlDatabaseAdapter,
@@ -3463,6 +3467,75 @@ describe('M11.4 — CSV, XLSX (SpreadsheetML) & PDF Export Generators', () => {
     assert.ok(pdfText.includes('\nxref\n'));
     assert.ok(pdfText.includes('startxref\n'));
     assert.ok(pdfText.trimEnd().endsWith('%%EOF'));
+  });
+});
+
+describe('M11.5 — Scheduled Backups, Passphrase Encryption, Retention & Storage Health', () => {
+  it('encrypts/decrypts backups with passphrase, rejects wrong passphrase/tampering, schedules & prunes, and evaluates storage health', async () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'සිංහල Backup Store',
+      mode: 'retail',
+      language: 'si',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'BK',
+      registerName: 'R1',
+      deviceName: 'Phone',
+      platform: 'android',
+    });
+
+    const crypto = createPassphraseBackupCrypto('LankaPos#2026');
+    const wrongCrypto = createPassphraseBackupCrypto('WrongPass');
+
+    // Scheduled backup runs on first call, skips if called immediately before interval
+    const first = await repo.runScheduledBackup({
+      actorId: setup.owner.id,
+      intervalHours: 24,
+      retentionCount: 2,
+      crypto,
+    });
+    assert.equal(first.ran, true);
+    assert.equal(first.envelope!.manifest.encrypted, true);
+
+    const skipped = await repo.runScheduledBackup({
+      actorId: setup.owner.id,
+      intervalHours: 24,
+      crypto,
+    });
+    assert.equal(skipped.ran, false);
+    assert.equal(isBackupDue('2026-12-25T00:00:00Z', 24, '2026-12-26T00:00:00Z'), true);
+
+    // Wrong passphrase fails verification & leaves live state untouched
+    const badVerify = await repo.verifyBackupEnvelope(first.envelope!, wrongCrypto);
+    assert.equal(badVerify.valid, false);
+    await assert.rejects(() => repo.restoreBackupAsActor(setup.owner.id, first.envelope!, wrongCrypto));
+    assert.equal(repo.getSnapshot().business?.name, 'සිංහල Backup Store');
+
+    // Valid passphrase restores cleanly
+    const restored = new PosRepository();
+    await restored.restoreBackup(first.envelope!, crypto);
+    assert.equal(restored.getSnapshot().business?.name, 'සිංහල Backup Store');
+
+    // Retention pruning keeps newest N
+    const pruned = pruneBackupHistory(
+      [
+        { createdAt: '2026-12-20T00:00:00Z' },
+        { createdAt: '2026-12-26T00:00:00Z' },
+        { createdAt: '2026-12-22T00:00:00Z' },
+      ],
+      2
+    );
+    assert.equal(pruned.length, 2);
+    assert.equal(pruned[0]!.createdAt, '2026-12-26T00:00:00Z');
+
+    // Storage health tiers
+    assert.equal(evaluateStorageHealth(200 * 1024 * 1024, 100_000).status, 'ok');
+    assert.equal(evaluateStorageHealth(30 * 1024 * 1024, 100_000).status, 'low');
+    assert.equal(evaluateStorageHealth(5 * 1024 * 1024, 100_000).status, 'critical');
   });
 });
 

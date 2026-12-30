@@ -146,7 +146,15 @@ import {
   type ProfitAndLossReport,
   type TrialBalanceReport,
 } from './accounting';
-import { createBackupEnvelope, verifyAndExtractBackup, type BackupCryptoAdapter, type BackupEnvelope } from './backup';
+import {
+  createBackupEnvelope,
+  isBackupDue,
+  pruneBackupHistory,
+  verifyAndExtractBackup,
+  type BackupCryptoAdapter,
+  type BackupEnvelope,
+  type BackupManifest,
+} from './backup';
 import {
   generateReportExportFile,
   inventoryValuationToExportDoc,
@@ -241,6 +249,7 @@ export interface PosStateSnapshot {
   productSalesSummaries: ProductSalesSummary[];
   cashierSalesSummaries: CashierSalesSummary[];
   inventoryValuationSnapshots: InventoryValuationSnapshot[];
+  backupHistory: BackupManifest[];
   auditLogs: AuditLogEntry[];
   syncEvents: SyncEvent[];
   syncSeq: number;
@@ -314,6 +323,7 @@ function emptyState(): PosStateSnapshot {
     productSalesSummaries: [],
     cashierSalesSummaries: [],
     inventoryValuationSnapshots: [],
+    backupHistory: [],
     auditLogs: [],
     syncEvents: [],
     syncSeq: 0,
@@ -5982,7 +5992,7 @@ export class PosRepository {
   async exportBackup(crypto?: BackupCryptoAdapter): Promise<BackupEnvelope> {
     const business = this.requireBusiness();
     const deviceId = this.state.devices[0]?.id ?? 'local-device';
-    return createBackupEnvelope(
+    const envelope = await createBackupEnvelope(
       this.state,
       {
         schemaVersion: this.state.schemaVersion,
@@ -5991,13 +6001,72 @@ export class PosRepository {
       },
       crypto
     );
+    this.state.backupHistory = pruneBackupHistory(
+      [...this.state.backupHistory, envelope.manifest],
+      20
+    );
+    return envelope;
+  }
+
+  async runScheduledBackup(params: {
+    actorId: string;
+    intervalHours: number;
+    retentionCount?: number;
+    nowIsoOverride?: string;
+    crypto?: BackupCryptoAdapter;
+  }): Promise<{ ran: boolean; envelope?: BackupEnvelope }> {
+    const actor = this.requireUser(params.actorId);
+    assertPermission(actor, 'backup.manage');
+    const latest = this.state.backupHistory[0]?.createdAt;
+    if (!isBackupDue(latest, params.intervalHours, params.nowIsoOverride)) {
+      return { ran: false };
+    }
+    const envelope = await this.exportBackup(params.crypto);
+    if (params.retentionCount !== undefined) {
+      this.state.backupHistory = pruneBackupHistory(
+        this.state.backupHistory,
+        params.retentionCount
+      );
+    }
+    return { ran: true, envelope };
+  }
+
+  async verifyBackupEnvelope(
+    envelope: BackupEnvelope,
+    crypto?: BackupCryptoAdapter
+  ): Promise<{ valid: boolean; manifest?: BackupManifest; error?: string }> {
+    try {
+      const extracted = await verifyAndExtractBackup<PosStateSnapshot>(envelope, crypto);
+      if (!extracted.business || !Array.isArray(extracted.journalEntries)) {
+        return { valid: false, error: 'Invalid backup payload structure.' };
+      }
+      return { valid: true, manifest: envelope.manifest };
+    } catch (e) {
+      return { valid: false, error: e instanceof Error ? e.message : String(e) };
+    }
   }
 
   async restoreBackup(envelope: BackupEnvelope, crypto?: BackupCryptoAdapter): Promise<void> {
-    const extracted = await verifyAndExtractBackup<PosStateSnapshot>(envelope, crypto);
-    if (!extracted.business || !Array.isArray(extracted.journalEntries)) {
-      throw new Error('Invalid backup payload structure.');
+    const preRestoreCheckpoint = clone(this.state);
+    try {
+      const extracted = await verifyAndExtractBackup<PosStateSnapshot>(envelope, crypto);
+      if (!extracted.business || !Array.isArray(extracted.journalEntries)) {
+        throw new Error('Invalid backup payload structure.');
+      }
+      this.state = clone(extracted);
+    } catch (e) {
+      this.state = preRestoreCheckpoint;
+      throw e;
     }
-    this.state = clone(extracted);
+  }
+
+  async restoreBackupAsActor(
+    actorId: string,
+    envelope: BackupEnvelope,
+    crypto?: BackupCryptoAdapter
+  ): Promise<void> {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'backup.manage');
+    await this.restoreBackup(envelope, crypto);
   }
 }
