@@ -166,4 +166,10 @@ export const ta: Record<TranslationKey, string> = {
   'rep.exportXlsx': 'Excel ஏற்றுமதி',
   'rep.exportPdf': 'PDF ஏற்றுமதி',
   'rep.noData': 'இந்தக் காலத்திற்கு அறிக்கை தரவு இல்லை.',
+  'sync.title': 'ஒத்திசைவு வரிசை (விருப்பம்)',
+  'sync.pending': 'நிலுவையில்',
+  'sync.conflicts': 'முரண்பாடுகள்',
+  'sync.offlineReady': 'தனித்த இணையமில்லா முறை செயலில் உள்ளது. ஒத்திசைவு விருப்பமானது.',
+  'sync.resolveKeep': 'உள்ளூரை வைத்திரு',
+  'sync.resolveServer': 'சர்வரை ஏற்றுக்கொள்',
 };

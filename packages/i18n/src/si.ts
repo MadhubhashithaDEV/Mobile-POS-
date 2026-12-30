@@ -166,4 +166,10 @@ export const si: Record<TranslationKey, string> = {
   'rep.exportXlsx': 'Excel නිර්යාත කරන්න',
   'rep.exportPdf': 'PDF නිර්යාත කරන්න',
   'rep.noData': 'මෙම කාලසීමාව සඳහා වාර්තා දත්ත නොමැත.',
+  'sync.title': 'සමමුහුර්ත පෝලිම (විකල්ප)',
+  'sync.pending': 'පොරොත්තු',
+  'sync.conflicts': 'ගැටුම්',
+  'sync.offlineReady': 'ස්වාධීන අන්තර්ජාල රහිත ප්‍රකාරය සක්‍රියයි. සමමුහුර්තකරණය විකල්ප වේ.',
+  'sync.resolveKeep': 'දේශීය දත්ත තබාගන්න',
+  'sync.resolveServer': 'සේවාදායකය පිළිගන්න',
 };

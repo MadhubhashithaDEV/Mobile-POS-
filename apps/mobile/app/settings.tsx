@@ -148,6 +148,49 @@ export default function SettingsScreen(): React.ReactElement {
               <Text style={[styles.meta, { color: colors.textPrimary }]}>{backupMessage}</Text>
             ) : null}
           </PosCard>
+
+          <PosCard colors={colors} style={styles.card}>
+            <View style={styles.rowBetween}>
+              <Text style={[styles.title, { color: colors.textPrimary }]}>{tr('sync.title')}</Text>
+              <StatusBadge
+                label={`${tr('sync.pending')}: ${repo.getSyncQueueSummary().pendingCount}`}
+                tone={repo.getSyncQueueSummary().conflictCount > 0 ? 'warning' : 'success'}
+                colors={colors}
+              />
+            </View>
+            <Text style={[styles.meta, { color: colors.textSecondary }]}>
+              {tr('sync.offlineReady')} ({tr('sync.conflicts')}: {repo.listSyncConflicts(true).length})
+            </Text>
+            {repo.listSyncConflicts(true).map((conflict) => (
+              <View key={conflict.id} style={styles.card}>
+                <Text style={[styles.meta, { color: colors.warning }]}>{conflict.conflictReason}</Text>
+                <View style={styles.wrapRow}>
+                  <PosButton
+                    label={tr('sync.resolveKeep')}
+                    variant="secondary"
+                    onPress={() => {
+                      const actorId = snap.users[0]?.id;
+                      if (!actorId) return;
+                      repo.resolveSyncConflict(actorId, conflict.id, 'keep_local');
+                      bumpVersion();
+                    }}
+                    theme={themeMode}
+                  />
+                  <PosButton
+                    label={tr('sync.resolveServer')}
+                    variant="secondary"
+                    onPress={() => {
+                      const actorId = snap.users[0]?.id;
+                      if (!actorId) return;
+                      repo.resolveSyncConflict(actorId, conflict.id, 'accept_server');
+                      bumpVersion();
+                    }}
+                    theme={themeMode}
+                  />
+                </View>
+              </View>
+            ))}
+          </PosCard>
         </View>
       </ScrollView>
     </SafeAreaView>

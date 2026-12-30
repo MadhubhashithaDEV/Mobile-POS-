@@ -213,7 +213,7 @@ flowchart LR
 **Goal:** Prepare for optional cloud sync and harden the standalone commercial app for store release.
 
 - [x] **M12.1** Produce optional backend & sync API blueprint (OpenAPI spec + Prisma schema blueprint + conflict resolution protocol for future NestJS/PostgreSQL service).
-- [ ] **M12.2** Implement local sync queue inspector, conflict record manager, and remote backup provider interface (strictly optional).
+- [x] **M12.2** Implement local sync queue inspector, conflict record manager, and remote backup provider interface (strictly optional).
 - [ ] **M12.3** Run database stress tests (10,000+ products / 50,000+ sale lines performance & integrity), migration rollback tests, and crash-recovery checks.
 - [ ] **M12.4** Finalize technical documentation: DB ERD, accounting posting rules, hardware compatibility matrix template, backup/recovery runbook, and maintenance guide.
 - [ ] `[!]` **M12.5** Security penetration test, SQLCipher/database encryption key-recovery verification, and Sri Lanka compliance sign-off (CBSL, LANKAQR, PCI DSS scope, IRD tax rules, PDPA Gazette verification including 1 Jan 2027 provisions).
@@ -237,4 +237,4 @@ flowchart LR
 | M9 | CRM, Loyalty & Workforce | Complete & Tested (Device render pending `npm install`) |
 | M10 | Industry-Specific Business Modes | Complete & Tested (All 8 modes verified in 40-test suite) |
 | M11 | Reporting, Exports & Advanced Offline Ops | Complete & Tested (M11.1–M11.6) |
-| M12 | Production Hardening, Sync Readiness & Release | In Progress (M12.1 complete & tested) |
+| M12 | Production Hardening, Sync Readiness & Release | In Progress (M12.1–M12.2 complete & tested) |

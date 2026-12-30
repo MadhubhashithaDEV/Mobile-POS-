@@ -28,6 +28,7 @@ import {
 } from '../packages/core/src';
 import {
   MIGRATIONS,
+  NoopOfflineRemoteBackupProvider,
   PosRepository,
   createPassphraseBackupCrypto,
   evaluateStorageHealth,
@@ -36,7 +37,9 @@ import {
   pruneBackupHistory,
   runMigrations,
   type AppliedMigrationRow,
+  type RemoteBackupProvider,
   type SqlDatabaseAdapter,
+  type SyncTransport,
 } from '../packages/db/src';
 import {
   DEFAULT_80MM_PROFILE,
@@ -3789,5 +3792,93 @@ describe('M12.1 — Optional Backend & Sync API Blueprint', () => {
     const blueprint = readFileSync('Docs/SyncBlueprint.md', 'utf8');
     assert.ok(blueprint.includes('strictly optional'));
     assert.ok(blueprint.includes('reverses_event_id'));
+  });
+});
+
+describe('M12.2 — Sync Queue Inspector, Conflict Manager & Optional Remote Backup', () => {
+  it('enqueues outbox events, flushes via optional SyncTransport, resolves conflicts, and uploads encrypted backup', async () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Galle Sync Mart',
+      mode: 'retail',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Galle',
+      branchCode: 'GAL',
+      registerName: 'R1',
+      deviceName: 'Phone-1',
+      platform: 'android',
+    });
+
+    const baseline = repo.getSyncQueueSummary();
+    const ev1 = repo.recordSyncEvent({
+      actorId: setup.owner.id,
+      deviceId: setup.device.id,
+      entityType: 'sale',
+      entityId: setup.register.id,
+      eventType: 'sale.completed',
+      payload: { total: 10000 },
+    });
+    const ev2 = repo.recordSyncEvent({
+      actorId: setup.owner.id,
+      deviceId: setup.device.id,
+      entityType: 'product',
+      entityId: setup.warehouse.id,
+      eventType: 'product.updated',
+      payload: { price: 25000 },
+    });
+    assert.equal(ev1.localSeq, baseline.lastLocalSeq + 1);
+    assert.equal(ev2.localSeq, baseline.lastLocalSeq + 2);
+    assert.equal(repo.getSyncQueueSummary().pendingCount, baseline.pendingCount + 2);
+
+    // Offline flush with no transport is a safe no-op
+    const offlineRes = await repo.flushSyncQueue(setup.owner.id);
+    assert.equal(offlineRes.skippedOffline, true);
+    assert.equal(repo.getSyncQueueSummary().pendingCount, baseline.pendingCount + 2);
+
+    // Mock SyncTransport accepts all except ev2 (conflict)
+    const mockTransport: SyncTransport = {
+      async pushEvents(events) {
+        return {
+          acceptedIds: events.filter((e) => e.id !== ev2.id).map((e) => e.id),
+          conflicts: [{ syncEventId: ev2.id, conflictReason: 'Stale product version' }],
+          serverCursor: 42,
+        };
+      },
+      async pullEvents() {
+        return { events: [], nextCursor: 42, hasMore: false };
+      },
+    };
+    const pushRes = await repo.flushSyncQueue(setup.owner.id, mockTransport);
+    assert.equal(pushRes.pushed, baseline.pendingCount + 1);
+    assert.equal(pushRes.conflicts, 1);
+    assert.equal(repo.getSyncQueueSummary().syncedCount, baseline.syncedCount + baseline.pendingCount + 1);
+    assert.equal(repo.getSyncQueueSummary().conflictCount, 1);
+
+    const conflicts = repo.listSyncConflicts(true);
+    assert.equal(conflicts.length, 1);
+    const resolved = repo.resolveSyncConflict(setup.owner.id, conflicts[0]!.id, 'keep_local');
+    assert.equal(resolved.resolution, 'keep_local');
+    assert.equal(repo.listSyncConflicts(true).length, 0);
+    assert.equal(repo.getSyncQueueSummary().pendingCount, 1);
+
+    // Optional RemoteBackupProvider: default Noop rejects in offline mode; mock provider succeeds
+    const envelope = await repo.exportBackup(createPassphraseBackupCrypto('secret-pass'));
+    await assert.rejects(() =>
+      repo.uploadBackupToRemote(setup.owner.id, envelope, new NoopOfflineRemoteBackupProvider())
+    );
+    const mockRemote: RemoteBackupProvider = {
+      async uploadBackup(env) {
+        return { remoteKey: `backups/${env.manifest.checksumSha256}.enc`, uploadedAt: '2026-12-31T03:30:00Z' };
+      },
+      async getLatestManifest() {
+        return envelope.manifest;
+      },
+    };
+    const uploaded = await repo.uploadBackupToRemote(setup.owner.id, envelope, mockRemote);
+    assert.ok(uploaded.remoteKey.includes(envelope.manifest.checksumSha256));
   });
 });

@@ -156,6 +156,16 @@ import {
   type BackupManifest,
 } from './backup';
 import {
+  createConflictRecord,
+  enqueueSyncEvent,
+  summarizeSyncQueue,
+  type RemoteBackupProvider,
+  type SyncConflictRecord,
+  type SyncConflictResolution,
+  type SyncQueueSummary,
+  type SyncTransport,
+} from './sync';
+import {
   generateReportExportFile,
   inventoryValuationToExportDoc,
   salesReportToExportDoc,
@@ -252,7 +262,9 @@ export interface PosStateSnapshot {
   backupHistory: BackupManifest[];
   auditLogs: AuditLogEntry[];
   syncEvents: SyncEvent[];
+  syncConflicts: SyncConflictRecord[];
   syncSeq: number;
+  lastSyncCursor: number;
   closedPeriods: string[]; // YYYY-MM closed accounting periods
 }
 
@@ -326,7 +338,9 @@ function emptyState(): PosStateSnapshot {
     backupHistory: [],
     auditLogs: [],
     syncEvents: [],
+    syncConflicts: [],
     syncSeq: 0,
+    lastSyncCursor: 0,
     closedPeriods: [],
   };
 }
@@ -6068,5 +6082,120 @@ export class PosRepository {
     const actor = this.requireUser(actorId);
     assertPermission(actor, 'backup.manage');
     await this.restoreBackup(envelope, crypto);
+  }
+
+  recordSyncEvent(params: {
+    actorId: string;
+    deviceId: string;
+    entityType: string;
+    entityId: string;
+    eventType: string;
+    payload: unknown;
+    reversesEventId?: string;
+  }): SyncEvent {
+    const actor = this.requireUser(params.actorId);
+    const ev = enqueueSyncEvent(this.state.syncEvents, {
+      deviceId: params.deviceId,
+      userId: actor.id,
+      entityType: params.entityType,
+      entityId: params.entityId,
+      eventType: params.eventType,
+      payload: params.payload,
+      reversesEventId: params.reversesEventId,
+    });
+    this.state.syncEvents.push(ev);
+    this.state.syncSeq = ev.localSeq;
+    return clone(ev);
+  }
+
+  getSyncQueueSummary(): SyncQueueSummary {
+    return summarizeSyncQueue(this.state.syncEvents);
+  }
+
+  listSyncEvents(status?: SyncEvent['status']): SyncEvent[] {
+    const list = status
+      ? this.state.syncEvents.filter((e) => e.status === status)
+      : this.state.syncEvents;
+    return clone(list);
+  }
+
+  listSyncConflicts(onlyUnresolved = false): SyncConflictRecord[] {
+    const list = onlyUnresolved
+      ? this.state.syncConflicts.filter((c) => !c.resolution)
+      : this.state.syncConflicts;
+    return clone(list);
+  }
+
+  flagSyncConflict(actorId: string, syncEventId: string, conflictReason: string): SyncConflictRecord {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'settings.manage');
+    const ev = this.state.syncEvents.find((e) => e.id === syncEventId);
+    if (!ev) throw new Error('Sync event not found.');
+    ev.status = 'conflict';
+    const conflict = createConflictRecord(syncEventId, conflictReason);
+    this.state.syncConflicts.push(conflict);
+    return clone(conflict);
+  }
+
+  resolveSyncConflict(
+    actorId: string,
+    conflictId: string,
+    resolution: SyncConflictResolution
+  ): SyncConflictRecord {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'settings.manage');
+    const conflict = this.state.syncConflicts.find((c) => c.id === conflictId);
+    if (!conflict) throw new Error('Sync conflict not found.');
+    conflict.resolution = resolution;
+    const ev = this.state.syncEvents.find((e) => e.id === conflict.syncEventId);
+    if (ev) {
+      ev.status = resolution === 'accept_server' ? 'synced' : 'pending';
+    }
+    return clone(conflict);
+  }
+
+  async flushSyncQueue(
+    actorId: string,
+    transport?: SyncTransport
+  ): Promise<{ pushed: number; conflicts: number; skippedOffline: boolean }> {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'settings.manage');
+    if (!transport) {
+      return { pushed: 0, conflicts: 0, skippedOffline: true };
+    }
+    const pending = this.state.syncEvents.filter((e) => e.status === 'pending');
+    if (pending.length === 0) {
+      return { pushed: 0, conflicts: 0, skippedOffline: false };
+    }
+    const res = await transport.pushEvents(clone(pending));
+    const acceptedSet = new Set(res.acceptedIds);
+    for (const ev of this.state.syncEvents) {
+      if (acceptedSet.has(ev.id)) {
+        ev.status = 'synced';
+      }
+    }
+    for (const c of res.conflicts) {
+      const ev = this.state.syncEvents.find((e) => e.id === c.syncEventId);
+      if (ev) ev.status = 'conflict';
+      this.state.syncConflicts.push(createConflictRecord(c.syncEventId, c.conflictReason));
+    }
+    if (res.serverCursor > this.state.lastSyncCursor) {
+      this.state.lastSyncCursor = res.serverCursor;
+    }
+    return {
+      pushed: res.acceptedIds.length,
+      conflicts: res.conflicts.length,
+      skippedOffline: false,
+    };
+  }
+
+  async uploadBackupToRemote(
+    actorId: string,
+    envelope: BackupEnvelope,
+    provider: RemoteBackupProvider
+  ): Promise<{ remoteKey: string; uploadedAt: string }> {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'backup.manage');
+    return provider.uploadBackup(envelope);
   }
 }

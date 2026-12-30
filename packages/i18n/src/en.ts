@@ -164,6 +164,12 @@ export const en = {
   'rep.exportXlsx': 'Export Excel',
   'rep.exportPdf': 'Export PDF',
   'rep.noData': 'No report data for this period.',
+  'sync.title': 'Sync Queue (Optional)',
+  'sync.pending': 'Pending',
+  'sync.conflicts': 'Conflicts',
+  'sync.offlineReady': 'Standalone offline mode active. Sync is optional.',
+  'sync.resolveKeep': 'Keep Local',
+  'sync.resolveServer': 'Accept Server',
 } as const;
 
 export type TranslationKey = keyof typeof en;
