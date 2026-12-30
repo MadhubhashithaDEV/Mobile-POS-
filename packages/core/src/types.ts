@@ -1012,6 +1012,38 @@ export interface ServiceWorkOrder {
   createdAt: string;
 }
 
+export interface DailySalesSummary {
+  businessId: string;
+  summaryDate: string; // YYYY-MM-DD
+  saleCount: number;
+  grossSales: MinorUnits;
+  netSales: MinorUnits;
+  taxTotal: MinorUnits;
+  discountTotal: MinorUnits;
+}
+
+export interface ProductSalesSummary {
+  productId: string;
+  summaryDate: string; // YYYY-MM-DD
+  quantityScaled: number;
+  revenue: MinorUnits;
+  cogs: MinorUnits;
+}
+
+export interface CashierSalesSummary {
+  cashierId: string;
+  summaryDate: string; // YYYY-MM-DD
+  saleCount: number;
+  netSales: MinorUnits;
+}
+
+export interface InventoryValuationSnapshot {
+  id: string;
+  warehouseId: string;
+  snapshotDate: string; // YYYY-MM-DD
+  totalValue: MinorUnits;
+}
+
 export interface AuditLogEntry {
   id: string;
   businessId: string;

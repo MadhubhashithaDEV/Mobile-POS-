@@ -8,10 +8,15 @@
 
 import { minor, type MinorUnits } from '../../core/src/money';
 import type {
+  CashierSalesSummary,
+  DailySalesSummary,
+  InventoryValuationSnapshot,
   PaymentMethodType,
+  ProductSalesSummary,
   StockMovement,
   StockMovementType,
 } from '../../core/src/types';
+import { generateUuid } from '../../core/src/uuid';
 import type { PosStateSnapshot } from './repository';
 
 export interface SalesReportFilter {
@@ -601,5 +606,154 @@ export function buildOutstandingBalancesReport(
     totalPayable: minor(Number(totalPayable)),
     customers,
     suppliers,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// M11.3: Summary Snapshot Builder & Ledger Reconciliation Verifier
+// -----------------------------------------------------------------------------
+
+export interface SummarySnapshotBundle {
+  summaryDate: string;
+  dailySalesSummary: DailySalesSummary;
+  productSalesSummaries: ProductSalesSummary[];
+  cashierSalesSummaries: CashierSalesSummary[];
+  inventoryValuationSnapshots: InventoryValuationSnapshot[];
+}
+
+export function buildSummarySnapshotsForDate(
+  snapshot: PosStateSnapshot,
+  summaryDate: string
+): SummarySnapshotBundle {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(summaryDate)) {
+    throw new Error(`summaryDate must be in YYYY-MM-DD format, got "${summaryDate}".`);
+  }
+  const businessId = snapshot.business?.id ?? '';
+  const salesReport = buildSalesAnalyticsReport(snapshot, {
+    fromDate: summaryDate,
+    toDate: summaryDate,
+  });
+
+  const dailySalesSummary: DailySalesSummary = {
+    businessId,
+    summaryDate,
+    saleCount: salesReport.saleCount,
+    grossSales: salesReport.grossSales,
+    netSales: salesReport.netSales,
+    taxTotal: salesReport.taxTotal,
+    discountTotal: salesReport.discountsTotal,
+  };
+
+  const productSalesSummaries: ProductSalesSummary[] = salesReport.byProduct.map((p) => ({
+    productId: p.productId,
+    summaryDate,
+    quantityScaled: p.quantityScaled,
+    revenue: p.revenue,
+    cogs: p.cogs,
+  }));
+
+  const cashierSalesSummaries: CashierSalesSummary[] = salesReport.byCashier.map((c) => ({
+    cashierId: c.cashierId,
+    summaryDate,
+    saleCount: c.saleCount,
+    netSales: c.netSales,
+  }));
+
+  const inventoryValuationSnapshots: InventoryValuationSnapshot[] = snapshot.warehouses.map(
+    (wh) => {
+      const val = buildInventoryValuationReport(snapshot, wh.id);
+      return {
+        id: generateUuid(),
+        warehouseId: wh.id,
+        snapshotDate: summaryDate,
+        totalValue: val.totalValue,
+      };
+    }
+  );
+
+  return {
+    summaryDate,
+    dailySalesSummary,
+    productSalesSummaries,
+    cashierSalesSummaries,
+    inventoryValuationSnapshots,
+  };
+}
+
+export function verifySnapshotsAgainstLedger(
+  snapshot: PosStateSnapshot,
+  summaryDate: string
+): { isReconciled: boolean; discrepancies: string[] } {
+  const expected = buildSummarySnapshotsForDate(snapshot, summaryDate);
+  const discrepancies: string[] = [];
+
+  const storedDaily = snapshot.dailySalesSummaries.find(
+    (d) => d.summaryDate === summaryDate
+  );
+  if (!storedDaily) {
+    discrepancies.push(`Missing daily_sales_summaries row for ${summaryDate}.`);
+  } else {
+    if (storedDaily.saleCount !== expected.dailySalesSummary.saleCount) {
+      discrepancies.push(
+        `Daily saleCount mismatch: stored ${storedDaily.saleCount} vs ledger ${expected.dailySalesSummary.saleCount}.`
+      );
+    }
+    if (storedDaily.netSales !== expected.dailySalesSummary.netSales) {
+      discrepancies.push(
+        `Daily netSales mismatch: stored ${storedDaily.netSales} vs ledger ${expected.dailySalesSummary.netSales}.`
+      );
+    }
+    if (storedDaily.taxTotal !== expected.dailySalesSummary.taxTotal) {
+      discrepancies.push(
+        `Daily taxTotal mismatch: stored ${storedDaily.taxTotal} vs ledger ${expected.dailySalesSummary.taxTotal}.`
+      );
+    }
+  }
+
+  const storedProducts = snapshot.productSalesSummaries.filter(
+    (p) => p.summaryDate === summaryDate
+  );
+  const storedProdRev = storedProducts.reduce((acc, p) => acc + p.revenue, 0);
+  const expectedProdRev = expected.productSalesSummaries.reduce(
+    (acc, p) => acc + p.revenue,
+    0
+  );
+  if (storedProdRev !== expectedProdRev) {
+    discrepancies.push(
+      `Product summary revenue mismatch: stored ${storedProdRev} vs ledger ${expectedProdRev}.`
+    );
+  }
+
+  const storedCashiers = snapshot.cashierSalesSummaries.filter(
+    (c) => c.summaryDate === summaryDate
+  );
+  const storedCashierNet = storedCashiers.reduce((acc, c) => acc + c.netSales, 0);
+  const expectedCashierNet = expected.cashierSalesSummaries.reduce(
+    (acc, c) => acc + c.netSales,
+    0
+  );
+  if (storedCashierNet !== expectedCashierNet) {
+    discrepancies.push(
+      `Cashier summary netSales mismatch: stored ${storedCashierNet} vs ledger ${expectedCashierNet}.`
+    );
+  }
+
+  const storedInv = snapshot.inventoryValuationSnapshots.filter(
+    (v) => v.snapshotDate === summaryDate
+  );
+  const storedInvTotal = storedInv.reduce((acc, v) => acc + v.totalValue, 0);
+  const expectedInvTotal = expected.inventoryValuationSnapshots.reduce(
+    (acc, v) => acc + v.totalValue,
+    0
+  );
+  if (storedInvTotal !== expectedInvTotal) {
+    discrepancies.push(
+      `Inventory valuation snapshot mismatch: stored ${storedInvTotal} vs ledger ${expectedInvTotal}.`
+    );
+  }
+
+  return {
+    isReconciled: discrepancies.length === 0,
+    discrepancies,
   };
 }

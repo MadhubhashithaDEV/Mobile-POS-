@@ -50,6 +50,7 @@ import type {
   BusinessMode,
   BusinessSettings,
   CartLineInput,
+  CashierSalesSummary,
   CashSession,
   Category,
   CommercialInvoice,
@@ -60,6 +61,7 @@ import type {
   CustomerAddress,
   CustomerGroup,
   CustomerLedgerEntry,
+  DailySalesSummary,
   DefaultRoleName,
   DeviceRecord,
   DiningArea,
@@ -70,6 +72,7 @@ import type {
   GiftCard,
   GiftCardTransaction,
   HeldOrder,
+  InventoryValuationSnapshot,
   JournalEntry,
   JournalLineInput,
   KitchenStation,
@@ -87,6 +90,7 @@ import type {
   Product,
   ProductPrice,
   ProductRecipe,
+  ProductSalesSummary,
   ProductTrackingType,
   ProductUnitBinding,
   Promotion,
@@ -149,6 +153,8 @@ import {
   buildReorderAlertReport,
   buildSalesAnalyticsReport,
   buildStockMovementReport,
+  buildSummarySnapshotsForDate,
+  verifySnapshotsAgainstLedger,
   type InventoryValuationReport,
   type OutstandingBalancesReport,
   type ReorderAlertRow,
@@ -156,6 +162,7 @@ import {
   type SalesReportFilter,
   type StockMovementFilter,
   type StockMovementReport,
+  type SummarySnapshotBundle,
 } from './reports';
 import { MIGRATIONS } from './schema';
 
@@ -221,6 +228,10 @@ export interface PosStateSnapshot {
   recipes: ProductRecipe[];
   serviceWorkOrders: ServiceWorkOrder[];
   approvalRequests: ApprovalRequest[];
+  dailySalesSummaries: DailySalesSummary[];
+  productSalesSummaries: ProductSalesSummary[];
+  cashierSalesSummaries: CashierSalesSummary[];
+  inventoryValuationSnapshots: InventoryValuationSnapshot[];
   auditLogs: AuditLogEntry[];
   syncEvents: SyncEvent[];
   syncSeq: number;
@@ -290,6 +301,10 @@ function emptyState(): PosStateSnapshot {
     recipes: [],
     serviceWorkOrders: [],
     approvalRequests: [],
+    dailySalesSummaries: [],
+    productSalesSummaries: [],
+    cashierSalesSummaries: [],
+    inventoryValuationSnapshots: [],
     auditLogs: [],
     syncEvents: [],
     syncSeq: 0,
@@ -5875,6 +5890,42 @@ export class PosRepository {
     const actor = this.requireUser(actorId);
     assertPermission(actor, 'reports.view');
     return buildOutstandingBalancesReport(this.state, asOfDate);
+  }
+
+  rebuildSummarySnapshots(actorId: string, summaryDate: string): SummarySnapshotBundle {
+    return this.runInTransaction(() => {
+      const actor = this.requireUser(actorId);
+      assertPermission(actor, 'reports.view');
+      const bundle = buildSummarySnapshotsForDate(this.state, summaryDate);
+
+      this.state.dailySalesSummaries = [
+        ...this.state.dailySalesSummaries.filter((d) => d.summaryDate !== summaryDate),
+        bundle.dailySalesSummary,
+      ];
+      this.state.productSalesSummaries = [
+        ...this.state.productSalesSummaries.filter((p) => p.summaryDate !== summaryDate),
+        ...bundle.productSalesSummaries,
+      ];
+      this.state.cashierSalesSummaries = [
+        ...this.state.cashierSalesSummaries.filter((c) => c.summaryDate !== summaryDate),
+        ...bundle.cashierSalesSummaries,
+      ];
+      this.state.inventoryValuationSnapshots = [
+        ...this.state.inventoryValuationSnapshots.filter((v) => v.snapshotDate !== summaryDate),
+        ...bundle.inventoryValuationSnapshots,
+      ];
+
+      return clone(bundle);
+    });
+  }
+
+  verifySummarySnapshots(
+    actorId: string,
+    summaryDate: string
+  ): { isReconciled: boolean; discrepancies: string[] } {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'reports.view');
+    return verifySnapshotsAgainstLedger(this.state, summaryDate);
   }
 
   // ---------------------------------------------------------------------------

@@ -3325,6 +3325,71 @@ describe('M11.2 — Inventory Valuation, Movement, Reorder Alert & Outstanding B
   });
 });
 
+describe('M11.3 — Summary Snapshot Builder & Ledger Reconciliation', () => {
+  it('builds idempotent daily/product/cashier/inventory snapshots, detects stale drift after refund, and reconciles cleanly after rebuild', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'Snapshot Test Store',
+      mode: 'retail',
+      language: 'en',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'SN',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+
+    const p1 = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'ITEM-A',
+      name: 'Item A',
+      costPrice: parseMoney('200.00'),
+      basePrice: parseMoney('500.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: p1.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 10000,
+      unitCost: parseMoney('200.00'),
+    });
+
+    const sale = repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      asOfIso: '2026-12-26T10:00:00Z',
+      lines: [{ productId: p1.id, quantityScaled: 2000 }],
+      payments: [{ method: 'cash', amount: parseMoney('1000.00'), isVerified: true }],
+    });
+
+    const bundle1 = repo.rebuildSummarySnapshots(setup.owner.id, '2026-12-26');
+    assert.equal(bundle1.dailySalesSummary.netSales, parseMoney('1000.00'));
+    assert.equal(bundle1.productSalesSummaries[0]!.cogs, parseMoney('400.00'));
+    assert.equal(bundle1.cashierSalesSummaries[0]!.saleCount, 1);
+    assert.equal(bundle1.inventoryValuationSnapshots[0]!.totalValue, parseMoney('1600.00'));
+    assert.equal(repo.verifySummarySnapshots(setup.owner.id, '2026-12-26').isReconciled, true);
+
+    // Void the sale -> stored snapshots become stale and verification MUST flag discrepancies
+    repo.voidSale({ actorId: setup.owner.id, saleId: sale.id, reason: 'Cancel' });
+    const staleCheck = repo.verifySummarySnapshots(setup.owner.id, '2026-12-26');
+    assert.equal(staleCheck.isReconciled, false);
+    assert.ok(staleCheck.discrepancies.length >= 3);
+
+    // Idempotent rebuild brings snapshots back into exact ledger reconciliation without duplicates
+    repo.rebuildSummarySnapshots(setup.owner.id, '2026-12-26');
+    assert.equal(repo.verifySummarySnapshots(setup.owner.id, '2026-12-26').isReconciled, true);
+    const snap = repo.getSnapshot();
+    assert.equal(snap.dailySalesSummaries.length, 1);
+    assert.equal(snap.dailySalesSummaries[0]!.netSales, minor(0));
+    assert.equal(snap.inventoryValuationSnapshots[0]!.totalValue, parseMoney('2000.00'));
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [
