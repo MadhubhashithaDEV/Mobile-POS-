@@ -4184,3 +4184,34 @@ describe('M12.3 — Database Stress (10k Products / 50k Sale Lines), Migration R
     assert.equal(repo.getStockBalance(prod.id, setup.warehouse.id), 5000);
   });
 });
+
+describe('M12.4 — Technical Documentation Deliverables', () => {
+  it('verifies DB ERD, accounting posting rules, hardware matrix, and backup/maintenance runbook exist with core references', () => {
+    const files = [
+      'Docs/DatabaseERD.md',
+      'Docs/AccountingPostingRules.md',
+      'Docs/HardwareCompatibilityMatrix.md',
+      'Docs/BackupRecoveryAndMaintenanceRunbook.md',
+    ];
+    for (const f of files) {
+      assert.equal(existsSync(f), true, `Missing ${f}`);
+    }
+
+    const erd = readFileSync('Docs/DatabaseERD.md', 'utf8');
+    assert.ok(erd.includes('erDiagram'));
+    assert.ok(erd.includes('16 Schema Domains'));
+
+    const coa = readFileSync('Docs/AccountingPostingRules.md', 'utf8');
+    for (const code of ['1000', '1100', '1200', '2000', '2100', '4000', '5000']) {
+      assert.ok(coa.includes(code));
+    }
+
+    const hw = readFileSync('Docs/HardwareCompatibilityMatrix.md', 'utf8');
+    assert.ok(hw.includes('LANKAQR'));
+    assert.ok(hw.includes('ESC/POS'));
+
+    const runbook = readFileSync('Docs/BackupRecoveryAndMaintenanceRunbook.md', 'utf8');
+    assert.ok(runbook.includes('preRestoreCheckpoint'));
+    assert.ok(runbook.includes('runMigrations'));
+  });
+});
