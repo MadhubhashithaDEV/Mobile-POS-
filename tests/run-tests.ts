@@ -3390,6 +3390,82 @@ describe('M11.3 — Summary Snapshot Builder & Ledger Reconciliation', () => {
   });
 });
 
+describe('M11.4 — CSV, XLSX (SpreadsheetML) & PDF Export Generators', () => {
+  it('generates UTF-8 BOM CSV for Sinhala/Tamil, valid SpreadsheetML XML, valid PDF 1.4 xref bytes, and enforces RBAC', () => {
+    const repo = new PosRepository();
+    const setup = repo.onboardBusiness({
+      businessName: 'සිංහල Export Mart',
+      mode: 'retail',
+      language: 'si',
+      taxMode: 'none',
+      ownerName: 'Owner',
+      ownerUsername: 'owner',
+      ownerPin: '1234',
+      branchName: 'Main',
+      branchCode: 'EX',
+      registerName: 'R1',
+      deviceName: 'Tablet',
+      platform: 'android',
+    });
+    const cashier = repo.createUser({
+      actorId: setup.owner.id,
+      name: 'Cashier',
+      username: 'cashier1',
+      pin: '1111',
+      role: 'cashier',
+    });
+    const prod = repo.createProduct({
+      actorId: setup.owner.id,
+      sku: 'TEA-100',
+      name: 'තේ කොළ, "Special" 100g',
+      costPrice: parseMoney('200.00'),
+      basePrice: parseMoney('350.00'),
+    });
+    repo.receiveOpeningStock({
+      actorId: setup.owner.id,
+      productId: prod.id,
+      warehouseId: setup.warehouse.id,
+      quantityScaled: 10000,
+      unitCost: parseMoney('200.00'),
+    });
+    repo.completeSale({
+      cashierId: setup.owner.id,
+      registerId: setup.register.id,
+      warehouseId: setup.warehouse.id,
+      asOfIso: '2026-12-26T09:00:00Z',
+      lines: [{ productId: prod.id, quantityScaled: 2000 }],
+      payments: [{ method: 'cash', amount: parseMoney('700.00'), isVerified: true }],
+    });
+
+    // Cashier cannot export reports
+    assert.throws(() => repo.exportReport(cashier.id, 'sales_analytics', 'csv'));
+
+    // 1. CSV has UTF-8 BOM + RFC 4180 escaped quotes/commas + Sinhala preserved
+    const csvFile = repo.exportReport(setup.owner.id, 'inventory_valuation', 'csv');
+    assert.equal(csvFile.bytes[0], 0xef);
+    assert.equal(csvFile.bytes[1], 0xbb);
+    assert.equal(csvFile.bytes[2], 0xbf);
+    const csvText = new TextDecoder('utf-8').decode(csvFile.bytes);
+    assert.ok(csvText.includes('"තේ කොළ, ""Special"" 100g"'));
+    assert.ok(csvText.includes('LKR 1,600.00'));
+
+    // 2. XLSX SpreadsheetML XML
+    const xlsFile = repo.exportReport(setup.owner.id, 'sales_analytics', 'xlsx');
+    const xlsText = new TextDecoder('utf-8').decode(xlsFile.bytes);
+    assert.ok(xlsText.startsWith('<?xml version="1.0"'));
+    assert.ok(xlsText.includes('<Workbook'));
+    assert.ok(xlsText.includes('LKR 700.00'));
+
+    // 3. PDF 1.4 valid header, xref table & %%EOF
+    const pdfFile = repo.exportReport(setup.owner.id, 'trial_balance', 'pdf');
+    const pdfText = new TextDecoder('utf-8').decode(pdfFile.bytes);
+    assert.ok(pdfText.startsWith('%PDF-1.4\n'));
+    assert.ok(pdfText.includes('\nxref\n'));
+    assert.ok(pdfText.includes('startxref\n'));
+    assert.ok(pdfText.trimEnd().endsWith('%%EOF'));
+  });
+});
+
 describe('M3.8 / ui-ux-pro-max — Light & Dark Theme WCAG Contrast Verification', () => {
   it('enforces >= 4.5:1 contrast for all normal text token pairs in both themes', () => {
     for (const [name, theme] of [

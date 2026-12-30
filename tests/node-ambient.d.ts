@@ -15,3 +15,8 @@ declare module 'node:assert/strict' {
     message?: string
   ): Promise<void>;
 }
+
+declare class TextDecoder {
+  constructor(encoding?: string);
+  decode(input?: Uint8Array): string;
+}

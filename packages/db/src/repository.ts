@@ -148,6 +148,15 @@ import {
 } from './accounting';
 import { createBackupEnvelope, verifyAndExtractBackup, type BackupCryptoAdapter, type BackupEnvelope } from './backup';
 import {
+  generateReportExportFile,
+  inventoryValuationToExportDoc,
+  salesReportToExportDoc,
+  trialBalanceToExportDoc,
+  type ExportFormat,
+  type ExportReportKind,
+  type GeneratedExportFile,
+} from './exports';
+import {
   buildInventoryValuationReport,
   buildOutstandingBalancesReport,
   buildReorderAlertReport,
@@ -5926,6 +5935,40 @@ export class PosRepository {
     const actor = this.requireUser(actorId);
     assertPermission(actor, 'reports.view');
     return verifySnapshotsAgainstLedger(this.state, summaryDate);
+  }
+
+  exportReport(
+    actorId: string,
+    kind: ExportReportKind,
+    format: ExportFormat,
+    filter?: SalesReportFilter
+  ): GeneratedExportFile {
+    const actor = this.requireUser(actorId);
+    assertPermission(actor, 'reports.view');
+    const currency = this.state.business?.currency ?? 'LKR';
+
+    if (kind === 'sales_analytics') {
+      const report = buildSalesAnalyticsReport(this.state, filter);
+      return generateReportExportFile(
+        salesReportToExportDoc(report, currency),
+        format,
+        'sales-analytics'
+      );
+    }
+    if (kind === 'inventory_valuation') {
+      const report = buildInventoryValuationReport(this.state);
+      return generateReportExportFile(
+        inventoryValuationToExportDoc(report, currency),
+        format,
+        'inventory-valuation'
+      );
+    }
+    const tb = this.getTrialBalance();
+    return generateReportExportFile(
+      trialBalanceToExportDoc(tb, currency),
+      format,
+      'trial-balance'
+    );
   }
 
   // ---------------------------------------------------------------------------
