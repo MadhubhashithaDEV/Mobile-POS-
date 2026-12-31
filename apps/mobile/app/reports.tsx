@@ -119,7 +119,7 @@ export default function ReportsScreen(): React.ReactElement {
                   <Text
                     style={[
                       styles.chipText,
-                      { color: selected ? colors.textOnPrimary : colors.textPrimary },
+                      { color: selected ? colors.onPrimary : colors.textPrimary },
                     ]}
                   >
                     {item.label}
@@ -142,7 +142,7 @@ export default function ReportsScreen(): React.ReactElement {
                   style={({ pressed }) => [
                     styles.filterChip,
                     {
-                      backgroundColor: selected ? colors.surfaceAlt : colors.surface,
+                      backgroundColor: selected ? colors.surfaceElevated : colors.surface,
                       borderColor: selected ? colors.primary : colors.border,
                       opacity: pressed ? 0.85 : 1,
                     },
@@ -258,7 +258,7 @@ export default function ReportsScreen(): React.ReactElement {
                   {formatMoney(data.valuation.totalValue, currency)}
                 </Text>
                 <Text style={{ color: colors.textSecondary }}>
-                  {data.valuation.items.length} SKU(s) tracked
+                  {data.valuation.rows.length} SKU(s) tracked
                 </Text>
               </PosCard>
 
@@ -277,9 +277,9 @@ export default function ReportsScreen(): React.ReactElement {
                   <Text style={{ color: colors.textSecondary }}>All stock levels above reorder threshold.</Text>
                 ) : (
                   data.reorderAlerts.map((alert) => (
-                    <View key={`${alert.warehouseId}-${alert.productId}`} style={styles.rowBetween}>
+                    <View key={alert.productId} style={styles.rowBetween}>
                       <Text style={{ color: colors.textPrimary }}>
-                        {alert.productName} ({alert.sku})
+                        {alert.name} ({alert.sku})
                       </Text>
                       <Text style={{ color: colors.danger }}>
                         -{alert.deficitScaled / 1000}

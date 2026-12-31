@@ -117,8 +117,11 @@ function base64ToBytes(b64: string): Uint8Array {
 }
 
 function decodeUtf8(bytes: Uint8Array): string {
-  if (typeof TextDecoder !== 'undefined') {
-    return new TextDecoder('utf-8').decode(bytes);
+  const TD = (globalThis as unknown as {
+    TextDecoder?: new (enc?: string) => { decode(b: Uint8Array): string };
+  }).TextDecoder;
+  if (TD) {
+    return new TD('utf-8').decode(bytes);
   }
   let out = '';
   for (let i = 0; i < bytes.length; ) {

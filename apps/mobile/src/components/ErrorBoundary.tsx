@@ -12,7 +12,7 @@ interface State {
 }
 
 export class ErrorBoundary extends React.Component<Props, State> {
-  state: State = { hasError: false, errorMessage: '' };
+  override state: State = { hasError: false, errorMessage: '' };
 
   static getDerivedStateFromError(error: Error): State {
     return { hasError: true, errorMessage: error.message || 'Unexpected application error' };
